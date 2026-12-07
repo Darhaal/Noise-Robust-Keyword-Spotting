@@ -1,0 +1,18 @@
+\begin{tabular}{lllrrrl}
+\toprule
+group & comparison & metric & Δ & 95\% CI low & 95\% CI high & significant \\
+\midrule
+seen & Clean CNN + TS (noisy val) − baseline & acc & 0.0000 & 0.0000 & 0.0000 & no \\
+seen & Clean CNN + TS (noisy val) − baseline & ece & -0.1482 & -0.1544 & -0.1423 & yes \\
+seen & Noise-aware CNN + TS (clean val) − baseline & acc & 0.4509 & 0.4309 & 0.4706 & yes \\
+seen & Noise-aware CNN + TS (clean val) − baseline & ece & -0.3135 & -0.3352 & -0.2916 & yes \\
+seen & Deep ensemble + TS, 5 clean CNNs − baseline & acc & -0.0251 & -0.0321 & -0.0182 & yes \\
+seen & Deep ensemble + TS, 5 clean CNNs − baseline & ece & 0.0315 & 0.0237 & 0.0390 & yes \\
+unseen & Clean CNN + TS (noisy val) − baseline & acc & 0.0000 & 0.0000 & 0.0000 & no \\
+unseen & Clean CNN + TS (noisy val) − baseline & ece & 0.0358 & 0.0083 & 0.0650 & yes \\
+unseen & Noise-aware CNN + TS (clean val) − baseline & acc & 0.1298 & 0.1124 & 0.1455 & yes \\
+unseen & Noise-aware CNN + TS (clean val) − baseline & ece & -0.0323 & -0.0441 & -0.0188 & yes \\
+unseen & Deep ensemble + TS, 5 clean CNNs − baseline & acc & 0.0235 & 0.0167 & 0.0299 & yes \\
+unseen & Deep ensemble + TS, 5 clean CNNs − baseline & ece & -0.0192 & -0.0262 & -0.0124 & yes \\
+\bottomrule
+\end{tabular}

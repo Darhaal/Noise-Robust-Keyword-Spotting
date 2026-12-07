@@ -1,0 +1,21 @@
+# LaTeX build files
+*.aux
+*.log
+*.out
+*.toc
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+*.nav
+*.snm
+*.vrb
+report/main.pdf
+presentation/slides.pdf
+
+# Python and Jupyter
+__pycache__/
+.ipynb_checkpoints/
+
+# local data and caches
+data/
+artifacts/

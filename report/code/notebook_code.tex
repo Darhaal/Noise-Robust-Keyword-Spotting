@@ -1,0 +1,1224 @@
+\subsection*{1. Setup}
+\begin{lstlisting}
+import hashlib
+import json
+import math
+import time
+import wave
+import warnings
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from joblib import Parallel, delayed
+from scipy.fft import dct
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import confusion_matrix, f1_score
+from sklearn.preprocessing import StandardScaler
+
+warnings.filterwarnings("ignore", category=UserWarning)
+
+ROOT = Path.cwd()                                   # the notebook lives in "Project 2/"
+DATA_DIR = ROOT / "data" / "speech_commands_v0.02"  # extracted speech_commands_v0.02.tar.gz
+ART = ROOT / "artifacts"                            # caches: audit table, features, trained runs
+RUNS = ART / "runs"
+RUNS.mkdir(parents=True, exist_ok=True)
+
+SR = 16000                                          # every clip is 16 kHz, mono, 16-bit
+COMMANDS = ["yes", "no", "up", "down", "left", "right", "on", "off", "stop", "go"]
+UNKNOWN, SILENCE = "_unknown_", "_silence_"
+CLASSES = COMMANDS + [UNKNOWN, SILENCE]
+CLASS_ID = {c: i for i, c in enumerate(CLASSES)}
+SPLITS = ["train", "val", "test"]
+
+SEEDS = [17, 42, 123]                               # model seeds
+DATA_SEED = 2026                                    # seed for unknown/silence sampling
+N_JOBS = 4                                          # parallel training processes (4 physical cores)
+torch.set_num_threads(4)
+
+plt.rcParams.update({"figure.dpi": 110, "axes.grid": True, "grid.alpha": 0.3, "axes.spines.top": False,
+                     "axes.spines.right": False, "font.size": 10})
+
+REPORT = ROOT / "report"                            # the LaTeX report reads its figures and tables from here
+(REPORT / "figures").mkdir(parents=True, exist_ok=True)
+(REPORT / "tables").mkdir(parents=True, exist_ok=True)
+
+
+def show(name):
+    """Save the current figure as a vector PDF for the report, then display it."""
+    plt.savefig(REPORT / "figures" / f"{name}.pdf", bbox_inches="tight")
+    plt.show()
+
+
+def save_table(df, name, digits=4, index=True):
+    """Write a table for the report (LaTeX booktabs) and return it unchanged, so a cell can still display it."""
+    df.to_latex(REPORT / "tables" / f"{name}.tex", float_format=f"%.{digits}f", escape=True, na_rep="",
+                index=index)
+    return df
+
+
+print("torch", torch.__version__, "| numpy", np.__version__, "| pandas", pd.__version__)
+print("data folder found:", DATA_DIR.exists())
+\end{lstlisting}
+\subsection*{2. Data audit}
+\begin{lstlisting}
+def read_wav(path):
+    """Read a 16 kHz mono 16-bit WAV file as an int16 array (fails loudly on any other format)."""
+    with wave.open(str(path), "rb") as wf:
+        assert wf.getframerate() == SR and wf.getnchannels() == 1 and wf.getsampwidth() == 2, path
+        return np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16)
+
+
+def scan_dataset(root):
+    """One row per speech clip with its split (from the official lists), speaker and audio statistics."""
+    val = set((root / "validation_list.txt").read_text().split())
+    test = set((root / "testing_list.txt").read_text().split())
+    rows = []
+    for wdir in sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith("_")):
+        for f in sorted(wdir.glob("*.wav")):
+            rel = f"{wdir.name}/{f.name}"
+            x = read_wav(f)
+            x32 = x.astype(np.int32)
+            rows.append({
+                "word": wdir.name, "path": rel,
+                "split": "test" if rel in test else "val" if rel in val else "train",
+                "speaker": f.name.split("_nohash_")[0],
+                "n_samples": len(x),
+                "peak": int(np.abs(x32).max()) if len(x) else 0,
+                "rms": float(np.sqrt(np.mean(x32.astype(np.float64) ** 2))) if len(x) else 0.0,
+                "md5": hashlib.md5(x.tobytes()).hexdigest(),
+            })
+    return pd.DataFrame(rows)
+
+
+AUDIT_CSV = ART / "audit_files.csv"
+if AUDIT_CSV.exists():
+    files = pd.read_csv(AUDIT_CSV)
+else:
+    t0 = time.time()
+    files = scan_dataset(DATA_DIR)
+    files.to_csv(AUDIT_CSV, index=False)
+    print(f"scanned {len(files):,} clips in {time.time() - t0:.0f} s")
+files.head()
+\end{lstlisting}
+\begin{lstlisting}
+spk = {s: set(files.loc[files.split == s, "speaker"]) for s in SPLITS}
+cmd = files.word.isin(COMMANDS)
+dup_groups = files[files.duplicated("md5", keep=False)].groupby("md5")
+cross_split_dups = sum(g.split.nunique() > 1 for _, g in dup_groups)
+
+audit = pd.Series({
+    "clips": len(files),
+    "words": files.word.nunique(),
+    "speakers": files.speaker.nunique(),
+    "command-word clips": int(cmd.sum()),
+    "clips per command word (min-max)": f"{files[cmd].word.value_counts().min():,}-"
+                                        f"{files[cmd].word.value_counts().max():,}",
+    "train / val / test clips": " / ".join(f"{(files.split == s).sum():,}" for s in SPLITS),
+    "train / val / test speakers": " / ".join(f"{len(spk[s]):,}" for s in SPLITS),
+    "speakers shared by two splits": len(spk["train"] & spk["val"]) + len(spk["train"] & spk["test"])
+                                     + len(spk["val"] & spk["test"]),
+    "clips shorter than 1 s": int((files.n_samples < SR).sum()),
+    "shortest clip (s)": round(files.n_samples.min() / SR, 3),
+    "longest clip (s)": round(files.n_samples.max() / SR, 3),
+    "clips reaching the 16-bit limit": int((files.peak >= 32767).sum()),
+    "near-silent clips (peak < 300)": int((files.peak < 300).sum()),
+    "exact-duplicate audio groups": dup_groups.ngroups,
+    "clips in duplicate groups": int(files.duplicated("md5", keep=False).sum()),
+    "duplicate groups spanning two words": int(sum(g.word.nunique() > 1 for _, g in dup_groups)),
+    "duplicate groups spanning two speakers": int(sum(g.speaker.nunique() > 1 for _, g in dup_groups)),
+    "duplicate groups spanning two splits": int(cross_split_dups),
+    "max clips by one speaker": int(files.speaker.value_counts().max()),
+})
+save_table(audit.to_frame("value"), "tab_audit")
+\end{lstlisting}
+\begin{lstlisting}
+fig, axes = plt.subplots(1, 3, figsize=(15, 3.8))
+counts = files.groupby(["word", "split"]).size().unstack()[SPLITS]
+counts = counts.loc[counts.sum(axis=1).sort_values(ascending=False).index]
+bottom = np.zeros(len(counts))
+for s, color in zip(SPLITS, ["#4C72B0", "#DD8452", "#55A868"]):
+    axes[0].bar(counts.index, counts[s], bottom=bottom, color=color, label=s)
+    bottom += counts[s].to_numpy()
+for lbl in axes[0].get_xticklabels():
+    lbl.set_fontweight("bold" if lbl.get_text() in COMMANDS else "normal")
+axes[0].tick_params(axis="x", rotation=90, labelsize=8)
+axes[0].set(title="Clips per word (command words in bold)", ylabel="clips")
+axes[0].legend()
+axes[1].hist(files.n_samples / SR, bins=60, color="#4C72B0")
+axes[1].set(title="Clip length", xlabel="seconds", ylabel="clips", yscale="log")
+axes[2].hist(files.peak, bins=60, color="#4C72B0")
+axes[2].set(title="Peak amplitude", xlabel="|sample| (16-bit)", ylabel="clips", yscale="log")
+plt.tight_layout()
+show("fig_audit")
+\end{lstlisting}
+\begin{lstlisting}
+NOISE_DIR = DATA_DIR / "_background_noise_"
+SEEN_NOISE = ["doing_the_dishes", "exercise_bike", "running_tap", "white_noise"]
+UNSEEN_NOISE = ["dude_miaowing", "pink_noise"]
+noise = {p.stem: read_wav(p) for p in sorted(NOISE_DIR.glob("*.wav"))}
+assert set(noise) == set(SEEN_NOISE + UNSEEN_NOISE)
+
+
+def split_in_time(x, fractions=(0.6, 0.2, 0.2)):
+    """Cut one noise recording into consecutive train / val / test segments."""
+    a = int(len(x) * fractions[0])
+    b = int(len(x) * (fractions[0] + fractions[1]))
+    return {"train": x[:a], "val": x[a:b], "test": x[b:]}
+
+
+noise_split = {name: split_in_time(x) for name, x in noise.items()}
+save_table(pd.DataFrame({name: {"seconds": len(x) / SR,
+                     "RMS (16-bit)": round(float(np.sqrt(np.mean(x.astype(np.float64) ** 2))), 1),
+                     "role": "seen" if name in SEEN_NOISE else "unseen",
+                     **{f"{s} s": round(len(noise_split[name][s]) / SR, 1) for s in SPLITS}}
+              for name, x in noise.items()}).T, "tab_noise", digits=1)
+\end{lstlisting}
+\subsection*{3. Data preparation}
+\begin{lstlisting}
+def drop_exact_duplicates(df):
+    """Keep one copy of every exact-duplicate recording (training copy first, if a group ever spanned splits)."""
+    order = df.split.map({"train": 0, "val": 1, "test": 2})
+    keep = df.assign(_o=order).sort_values("_o").drop_duplicates("md5", keep="first").drop(columns="_o")
+    return keep.sort_index()
+
+
+def select_split(df, split, rng):
+    """Command clips plus a sample of unknown clips for one split (silence is added separately)."""
+    d = df[df.split == split]
+    cmd_clips = d[d.word.isin(COMMANDS)].assign(label=lambda t: t.word)
+    n_per_class = int(round(len(cmd_clips) / len(COMMANDS)))
+    pool = d[~d.word.isin(COMMANDS)]
+    unk = pool.sample(n=n_per_class, random_state=int(rng.integers(2**31))).assign(label=UNKNOWN)
+    return pd.concat([cmd_clips, unk]), n_per_class
+
+
+def pad_to_1s(x):
+    """Zero-pad (symmetrically) or centre-crop a clip to exactly SR samples."""
+    if len(x) >= SR:
+        start = (len(x) - SR) // 2
+        return x[start:start + SR]
+    left = (SR - len(x)) // 2
+    return np.pad(x, (left, SR - len(x) - left))
+
+
+def silence_clips(split, n, rng, noise_names=SEEN_NOISE):
+    """n one-second crops of the given noise types (this split's segment only), each at a random volume."""
+    out = np.empty((n, SR), dtype=np.int16)
+    which = np.arange(n) % len(noise_names)            # equal share for every noise type
+    for i in range(n):
+        seg = noise_split[noise_names[which[i]]][split]
+        s = int(rng.integers(0, len(seg) - SR))
+        out[i] = np.round(seg[s:s + SR] * rng.uniform(0.0, 1.0)).astype(np.int16)
+    return out
+
+
+clean_files = drop_exact_duplicates(files)
+print(f"dropped {len(files) - len(clean_files):,} extra copies of exact-duplicate recordings; "
+      f"by split: {(files.split.value_counts() - clean_files.split.value_counts()).to_dict()}")
+
+PREP_FILES = [ART / f"{kind}_{s}.{ext}" for s in SPLITS
+              for kind, ext in (("waves", "npy"), ("labels", "npy"), ("meta", "csv"))]
+WAVES, LABELS, META = {}, {}, {}
+if all(p.exists() for p in PREP_FILES):              # cached from an earlier run (same DATA_SEED)
+    for s in SPLITS:
+        WAVES[s] = np.load(ART / f"waves_{s}.npy", mmap_mode="r")   # read-only, saves RAM
+        LABELS[s] = np.load(ART / f"labels_{s}.npy")
+        META[s] = pd.read_csv(ART / f"meta_{s}.csv")
+else:
+    rng = np.random.default_rng(DATA_SEED)
+    for s in SPLITS:
+        sel, n_per_class = select_split(clean_files, s, rng)
+        speech = np.stack([pad_to_1s(read_wav(DATA_DIR / p)) for p in sel.path])
+        WAVES[s] = np.concatenate([speech, silence_clips(s, n_per_class, rng)])
+        LABELS[s] = np.array([CLASS_ID[c] for c in sel.label] + [CLASS_ID[SILENCE]] * n_per_class)
+        META[s] = pd.concat([sel[["path", "word", "speaker"]].reset_index(drop=True),
+                             pd.DataFrame({"path": [f"<silence {i}>" for i in range(n_per_class)],
+                                           "word": SILENCE, "speaker": f"<silence-{s}>"})],
+                            ignore_index=True)
+        np.save(ART / f"waves_{s}.npy", WAVES[s])
+        np.save(ART / f"labels_{s}.npy", LABELS[s])
+        META[s].to_csv(ART / f"meta_{s}.csv", index=False)
+
+class_table = pd.DataFrame({s: pd.Series(LABELS[s]).map(dict(enumerate(CLASSES))).value_counts()
+                            for s in SPLITS}).reindex(CLASSES)
+class_table.loc["total"] = class_table.sum()
+save_table(class_table.T, "tab_splits")
+\end{lstlisting}
+\begin{lstlisting}
+N_FFT, WIN, HOP = 512, 400, 160
+
+
+def mel_filterbank(n_mels, n_fft=N_FFT, sr=SR, fmin=20.0, fmax=SR / 2):
+    """Triangular filters equally spaced on the mel scale (HTK formula), shape (n_mels, n_fft // 2 + 1)."""
+    hz_to_mel = lambda f: 2595.0 * np.log10(1.0 + f / 700.0)
+    mel_to_hz = lambda m: 700.0 * (10.0 ** (m / 2595.0) - 1.0)
+    edges = mel_to_hz(np.linspace(hz_to_mel(fmin), hz_to_mel(fmax), n_mels + 2))
+    bins = np.fft.rfftfreq(n_fft, 1.0 / sr)
+    fb = np.zeros((n_mels, len(bins)))
+    for i in range(n_mels):
+        lo, mid, hi = edges[i], edges[i + 1], edges[i + 2]
+        fb[i] = np.clip(np.minimum((bins - lo) / (mid - lo), (hi - bins) / (hi - mid)), 0.0, None)
+    return torch.tensor(fb, dtype=torch.float32)
+
+
+def logmel(waves, n_mels=40, batch=2048):
+    """(N, 16000) int16 or float waves -> (N, n_mels, 101) float32 log-mel spectrograms."""
+    fb, win, out = mel_filterbank(n_mels), torch.hann_window(WIN), []
+    for i in range(0, len(waves), batch):
+        x = torch.as_tensor(np.asarray(waves[i:i + batch], dtype=np.float32) / 32768.0)
+        spec = torch.stft(x, N_FFT, HOP, WIN, win, center=True, return_complex=True).abs() ** 2
+        out.append(torch.log(fb @ spec + 1e-6).numpy())
+    return np.concatenate(out)
+
+
+def feature_path(split, n_mels):
+    return ART / f"logmel{n_mels}_{split}.npy"
+
+
+for n_mels in (40, 64):                                # 64 bands are one of the tuning options
+    for split in SPLITS:
+        if not feature_path(split, n_mels).exists():
+            np.save(feature_path(split, n_mels), logmel(WAVES[split], n_mels))
+
+X = {s: np.load(feature_path(s, 40)) for s in SPLITS}
+Y = {s: LABELS[s] for s in SPLITS}
+print({s: X[s].shape for s in SPLITS})
+\end{lstlisting}
+\begin{lstlisting}
+fig, axes = plt.subplots(2, 6, figsize=(15, 4.6), sharex=True, sharey=True)
+for ax, c in zip(axes.ravel(), CLASSES):
+    i = int(np.flatnonzero(Y["train"] == CLASS_ID[c])[3])
+    ax.imshow(X["train"][i], origin="lower", aspect="auto", cmap="magma", vmin=-14, vmax=4)
+    ax.set_title(c, fontsize=10)
+    ax.grid(False)
+for ax in axes[:, 0]:
+    ax.set_ylabel("mel band")
+for ax in axes[1]:
+    ax.set_xlabel("frame (10 ms)")
+fig.suptitle("Example log-mel spectrograms from the training set (one per class)")
+plt.tight_layout()
+show("fig_logmel_examples")
+\end{lstlisting}
+\subsection*{4. Models, training loop and evaluation metrics}
+\begin{lstlisting}
+def make_act(name):
+    return {"relu": nn.ReLU, "gelu": nn.GELU, "silu": nn.SiLU, "elu": nn.ELU, "tanh": nn.Tanh}[name]()
+
+
+class ResBlock(nn.Module):
+    """Two 3x3 convolutions with batch norm. With residual=True the block input is added before the last activation."""
+
+    def __init__(self, ch, act, residual):
+        super().__init__()
+        self.conv1, self.bn1 = nn.Conv2d(ch, ch, 3, padding=1, bias=False), nn.BatchNorm2d(ch)
+        self.conv2, self.bn2 = nn.Conv2d(ch, ch, 3, padding=1, bias=False), nn.BatchNorm2d(ch)
+        self.act1, self.act2 = make_act(act), make_act(act)
+        self.residual = residual
+
+    def forward(self, x):
+        h = self.act1(self.bn1(self.conv1(x)))
+        h = self.bn2(self.conv2(h))
+        return self.act2(h + x if self.residual else h)
+
+
+class ResCNN(nn.Module):
+    """res8-style keyword-spotting CNN: stem conv + average pooling, residual blocks, global average pooling."""
+
+    def __init__(self, n_classes=12, width=32, n_blocks=3, pool=(4, 3), act="relu", residual=True, dropout=0.0):
+        super().__init__()
+        self.stem = nn.Sequential(nn.Conv2d(1, width, 3, padding=1, bias=False), nn.BatchNorm2d(width),
+                                  make_act(act), nn.AvgPool2d(pool))
+        self.blocks = nn.Sequential(*[ResBlock(width, act, residual) for _ in range(n_blocks)])
+        self.drop = nn.Dropout(dropout)
+        self.head = nn.Linear(width, n_classes)
+
+    def forward(self, x):                               # x: (batch, n_mels, frames)
+        h = self.blocks(self.stem(x.unsqueeze(1).contiguous(memory_format=torch.channels_last)))
+        return self.head(self.drop(h.mean(dim=(2, 3))))
+
+
+class CRNN(nn.Module):
+    """Two conv blocks (frequency pooling 4 then 2), a bidirectional GRU over time, mean over time."""
+
+    def __init__(self, n_classes=12, n_mels=40, width=32, hidden=64, act="relu", dropout=0.0):
+        super().__init__()
+        self.conv = nn.Sequential(
+            nn.Conv2d(1, width, 3, padding=1, bias=False), nn.BatchNorm2d(width), make_act(act), nn.MaxPool2d((4, 1)),
+            nn.Conv2d(width, width, 3, padding=1, bias=False), nn.BatchNorm2d(width), make_act(act),
+            nn.MaxPool2d((2, 1)))
+        self.gru = nn.GRU(width * (n_mels // 8), hidden, batch_first=True, bidirectional=True)
+        self.drop = nn.Dropout(dropout)
+        self.head = nn.Linear(2 * hidden, n_classes)
+
+    def forward(self, x):
+        h = self.conv(x.unsqueeze(1).contiguous(memory_format=torch.channels_last))  # (batch, width, n_mels/8, frames)
+        b, c, f, t = h.shape
+        h, _ = self.gru(h.permute(0, 3, 1, 2).reshape(b, t, c * f))
+        return self.head(self.drop(h.mean(dim=1)))
+
+
+class MLP(nn.Module):
+    """Baseline: fully connected layers on the flattened spectrogram."""
+
+    def __init__(self, n_classes=12, n_in=40 * 101, hidden=256, layers=2, act="relu", dropout=0.0):
+        super().__init__()
+        mods, d = [nn.Flatten()], n_in
+        for _ in range(layers):
+            mods += [nn.Linear(d, hidden), make_act(act), nn.Dropout(dropout)]
+            d = hidden
+        self.net = nn.Sequential(*mods, nn.Linear(d, n_classes))
+
+    def forward(self, x):
+        return self.net(x)
+
+
+def init_weights(model, scheme):
+    """'default' keeps PyTorch's initialization. The others re-initialize every conv and linear weight."""
+    if scheme == "default":
+        return
+    for m in model.modules():
+        if isinstance(m, (nn.Conv2d, nn.Linear)):
+            if scheme == "kaiming":
+                nn.init.kaiming_normal_(m.weight, nonlinearity="relu")
+            elif scheme == "xavier":
+                nn.init.xavier_uniform_(m.weight)
+            elif scheme == "orthogonal":
+                nn.init.orthogonal_(m.weight)
+            if m.bias is not None:
+                nn.init.zeros_(m.bias)
+
+
+def build_model(cfg):
+    if cfg["model"] == "rescnn":
+        m = ResCNN(width=cfg["width"], n_blocks=cfg["n_blocks"], pool=tuple(cfg["pool"]), act=cfg["act"],
+                   residual=cfg["residual"], dropout=cfg["dropout"])
+    elif cfg["model"] == "crnn":
+        m = CRNN(n_mels=cfg["n_mels"], width=cfg["width"], hidden=cfg["hidden"], act=cfg["act"],
+                 dropout=cfg["dropout"])
+    elif cfg["model"] == "mlp":
+        m = MLP(n_in=cfg["n_mels"] * 101, hidden=cfg["hidden"], layers=cfg["layers"], act=cfg["act"],
+                dropout=cfg["dropout"])
+    else:
+        raise ValueError(cfg["model"])
+    init_weights(m, cfg["init"])
+    return m.to(memory_format=torch.channels_last)      # ~1.6x faster convolutions on this CPU (oneDNN)
+
+
+def n_params(model):
+    return sum(p.numel() for p in model.parameters())
+
+
+pd.DataFrame({name: {"parameters": n_params(m)} for name, m in {
+    "ResCNN (width 16, 3 blocks; default)": ResCNN(width=16), "ResCNN (width 32, 3 blocks)": ResCNN(width=32),
+    "CRNN (width 32, GRU 64)": CRNN(), "MLP (2 x 256)": MLP()}.items()}).T
+\end{lstlisting}
+\begin{lstlisting}
+DATA_VERSION = "v1"        # change this if the data preparation changes, so old cached runs are not reused
+
+DEFAULT = dict(
+    model="rescnn", width=16, n_blocks=3, pool=[4, 3], hidden=64, layers=2, act="relu", residual=True,
+    dropout=0.0, init="default", n_mels=40, norm="global", optimizer="adamw", lr=1e-3, weight_decay=1e-4,
+    schedule="cosine", epochs=15, batch=128, patience=5, label_smoothing=0.0,
+    time_shift=0, spec_freq=0, spec_time=0, noise_aug=None, seed=17)
+
+
+def make_cfg(**changes):
+    unknown = set(changes) - set(DEFAULT)
+    assert not unknown, f"unknown config keys: {unknown}"
+    return {**DEFAULT, **changes}
+
+
+def run_key(cfg):
+    return hashlib.md5(json.dumps({**cfg, "_data": DATA_VERSION}, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def run_path(cfg):
+    return RUNS / f"{run_key(cfg)}.pt"
+
+
+def norm_stats(n_mels):
+    """Per-band mean and std of the training log-mel features (training data only), cached on disk."""
+    p = ART / f"normstats{n_mels}.npz"
+    if not p.exists():
+        x = np.load(feature_path("train", n_mels))
+        np.savez(p, mu=x.mean(axis=(0, 2)), sd=x.std(axis=(0, 2)))
+    d = np.load(p)
+    return torch.from_numpy(d["mu"].astype(np.float32)), torch.from_numpy(d["sd"].astype(np.float32))
+
+
+def normalize(x, how, stats):
+    if how == "global":
+        mu, sd = stats
+        return (x - mu[:, None]) / sd[:, None]
+    if how == "utterance":
+        return (x - x.mean(dim=(1, 2), keepdim=True)) / (x.std(dim=(1, 2), keepdim=True) + 1e-5)
+    return x
+
+
+def augment(x, cfg, gen):
+    """Random time shift (padded with each clip's minimum) and SpecAugment frequency/time masks (set to 0)."""
+    b, m, t = x.shape
+    if cfg["time_shift"]:
+        k = cfg["time_shift"]
+        shift = torch.randint(-k, k + 1, (b, 1), generator=gen)
+        src = torch.arange(t)[None, :] - shift                         # source frame of every output frame
+        valid = (src >= 0) & (src < t)
+        x = torch.gather(x, 2, src.clamp(0, t - 1)[:, None, :].expand(b, m, t))
+        x = torch.where(valid[:, None, :], x, x.amin(dim=(1, 2), keepdim=True))
+    for size, axis_len, dim in ((cfg["spec_freq"], m, 1), (cfg["spec_time"], t, 2)):
+        if size:
+            w = torch.randint(0, size + 1, (b, 1), generator=gen)
+            start = (torch.rand(b, 1, generator=gen) * (axis_len - w + 1)).long()
+            pos = torch.arange(axis_len)[None, :]
+            mask = (pos >= start) & (pos < start + w)
+            x = x.masked_fill(mask[:, :, None] if dim == 1 else mask[:, None, :], 0.0)
+    return x
+
+
+def mix_at_snr(speech, noise_crop, snr_db):
+    """Add noise to speech (float arrays, last axis = samples) so that 10 log10(P_speech / P_noise) = snr_db."""
+    ps = np.mean(speech ** 2, axis=-1, keepdims=True) + 1e-8
+    pn = np.mean(noise_crop ** 2, axis=-1, keepdims=True) + 1e-8
+    gain = np.sqrt(ps / (pn * 10.0 ** (np.reshape(snr_db, (-1, 1)) / 10.0)))
+    return np.clip(speech + gain * noise_crop, -32768, 32767)
+
+
+def make_optimizer(model, cfg):
+    if cfg["optimizer"] == "sgd":
+        return torch.optim.SGD(model.parameters(), lr=cfg["lr"], momentum=0.9, nesterov=True,
+                               weight_decay=cfg["weight_decay"])
+    if cfg["optimizer"] == "adam":                     # L2 penalty added to the gradient
+        return torch.optim.Adam(model.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
+    if cfg["optimizer"] == "adamw":                    # decoupled weight decay
+        return torch.optim.AdamW(model.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
+    if cfg["optimizer"] == "rmsprop":
+        return torch.optim.RMSprop(model.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
+    raise ValueError(cfg["optimizer"])
+
+
+def make_scheduler(opt, cfg, steps_per_epoch):
+    """Returns (scheduler, per_step). 'step' decays by 10x at 50% and 75% of the epochs."""
+    total = cfg["epochs"] * steps_per_epoch
+    s = cfg["schedule"]
+    if s == "constant":
+        return None, False
+    if s == "step":
+        e = cfg["epochs"]
+        return torch.optim.lr_scheduler.MultiStepLR(opt, [e // 2, (3 * e) // 4], 0.1), False
+    if s == "cosine":
+        return torch.optim.lr_scheduler.CosineAnnealingLR(opt, total), True
+    if s == "onecycle":
+        return torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=cfg["lr"], total_steps=total), True
+    raise ValueError(s)
+
+
+@torch.no_grad()
+def predict(model, x, batch=1024):
+    model.eval()
+    return np.concatenate([model(x[i:i + batch]).numpy() for i in range(0, len(x), batch)])
+
+
+def summarize(out):
+    h = out["history"]
+    return {"key": run_key(out["cfg"]), "val_acc": h[out["best_epoch"] - 1]["val_acc"],
+            "val_loss": h[out["best_epoch"] - 1]["val_loss"], "best_epoch": out["best_epoch"],
+            "epochs_run": len(h), "minutes": out["seconds"] / 60, "params": out["params"]}
+
+
+def train_run(cfg, threads=1):
+    """Train one configuration (or load it from the cache) and return a short summary."""
+    path = run_path(cfg)
+    if path.exists():
+        return summarize(torch.load(path, weights_only=False))
+    t0 = time.time()
+    torch.set_num_threads(threads)
+    torch.manual_seed(cfg["seed"])
+    rng = np.random.default_rng(cfg["seed"])
+    gen = torch.Generator().manual_seed(cfg["seed"])
+
+    x_tr = np.load(feature_path("train", cfg["n_mels"]), mmap_mode="r")
+    y_tr = np.load(ART / "labels_train.npy")
+    x_va = torch.from_numpy(np.load(feature_path("val", cfg["n_mels"])))
+    y_va = np.load(ART / "labels_val.npy")
+    stats = norm_stats(cfg["n_mels"])
+    x_va = normalize(x_va, cfg["norm"], stats)
+
+    na = cfg["noise_aug"]
+    if na:                                              # noise-aware training needs the raw waveforms
+        waves_tr = np.load(ART / "waves_train.npy", mmap_mode="r")
+        segs = [noise_split[n]["train"].astype(np.float32) for n in SEEN_NOISE]
+
+    def batch_features(idx):
+        if not na:
+            return torch.from_numpy(np.asarray(x_tr[idx]))
+        w = np.asarray(waves_tr[idx], dtype=np.float32)
+        use = (y_tr[idx] != CLASS_ID[SILENCE]) & (rng.random(len(idx)) < na["p"])
+        for i in np.flatnonzero(use):
+            seg = segs[rng.integers(len(segs))]
+            s = rng.integers(0, len(seg) - SR)
+            w[i] = mix_at_snr(w[i], seg[s:s + SR], rng.uniform(*na["snr"]))[0]
+        return torch.from_numpy(logmel(w, cfg["n_mels"]))
+
+    model = build_model(cfg)
+    opt = make_optimizer(model, cfg)
+    n, bs = len(y_tr), cfg["batch"]
+    sched, per_step = make_scheduler(opt, cfg, math.ceil(n / bs))
+    hist, best, best_state, best_logits, bad = [], (-1.0, np.inf), None, None, 0
+    for ep in range(1, cfg["epochs"] + 1):
+        model.train()
+        perm, total = rng.permutation(n), 0.0
+        for i in range(0, n, bs):
+            idx = np.sort(perm[i:i + bs])                # sorted reads are faster from the memory map
+            xb = augment(normalize(batch_features(idx), cfg["norm"], stats), cfg, gen)
+            loss = F.cross_entropy(model(xb), torch.from_numpy(y_tr[idx]).long(),
+                                   label_smoothing=cfg["label_smoothing"])
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            if sched is not None and per_step:
+                sched.step()
+            total += loss.item() * len(idx)
+        if sched is not None and not per_step:
+            sched.step()
+        logits = predict(model, x_va)
+        v_loss = F.cross_entropy(torch.from_numpy(logits), torch.from_numpy(y_va).long()).item()
+        v_acc = float((logits.argmax(1) == y_va).mean())
+        hist.append({"epoch": ep, "train_loss": total / n, "val_loss": v_loss, "val_acc": v_acc,
+                     "lr": opt.param_groups[0]["lr"]})
+        if (v_acc, -v_loss) > (best[0], -best[1]):
+            best, bad = (v_acc, v_loss), 0
+            best_state = {k: v.clone() for k, v in model.state_dict().items()}
+            best_logits, best_epoch = logits.astype(np.float32), ep
+        else:
+            bad += 1
+            if bad >= cfg["patience"]:
+                break
+    out = {"cfg": cfg, "history": hist, "best_epoch": best_epoch, "val_logits": best_logits, "state": best_state,
+           "seconds": time.time() - t0, "params": n_params(model)}
+    torch.save(out, path)
+    return summarize(out)
+
+
+def run_many(cfgs, n_jobs=N_JOBS):
+    """Train every configuration that is not cached yet and load all of them.
+
+    Full rounds of n_jobs runs train in parallel processes with one thread each. Leftover runs that cannot fill a
+    round share the spare threads, so a lone last run does not train on one core while the other cores sit idle."""
+    todo = list({run_key(c): c for c in cfgs if not run_path(c).exists()}.values())
+    if todo:
+        t0 = time.time()
+        cut = len(todo) - len(todo) % n_jobs
+        for part in (todo[:cut], todo[cut:]):
+            if len(part) == 1:
+                train_run(part[0], threads=N_JOBS)
+            elif part:
+                workers = min(n_jobs, len(part))
+                Parallel(n_jobs=workers, backend="loky")(delayed(train_run)(c, max(1, N_JOBS // workers))
+                                                         for c in part)
+        print(f"trained {len(todo)} new run(s) in {(time.time() - t0) / 60:.1f} min")
+    return [torch.load(run_path(c), weights_only=False) for c in cfgs]
+
+
+for m in (40, 64):
+    norm_stats(m)                                       # compute once here, before any parallel workers start
+\end{lstlisting}
+\begin{lstlisting}
+def softmax_np(z):
+    z = z - z.max(axis=1, keepdims=True)
+    e = np.exp(z)
+    return e / e.sum(axis=1, keepdims=True)
+
+
+def ece_score(conf, correct, n_bins=15):
+    """Expected calibration error: bin by confidence, average |accuracy - confidence| weighted by bin size."""
+    bins = np.minimum((conf * n_bins).astype(int), n_bins - 1)
+    return sum(abs(correct[bins == b].mean() - conf[bins == b].mean()) * (bins == b).mean()
+               for b in range(n_bins) if (bins == b).any())
+
+
+def evaluate(logits, y, temperature=1.0):
+    p = softmax_np(logits / temperature)
+    pred, conf = p.argmax(1), p.max(1)
+    cmd_true, cmd_pred = y < len(COMMANDS), pred < len(COMMANDS)
+    onehot = np.eye(len(CLASSES))[y]
+    return {"acc": float((pred == y).mean()),
+            "macro_f1": float(f1_score(y, pred, average="macro")),
+            "far": float(cmd_pred[~cmd_true].mean()),
+            "frr": float((~cmd_pred[cmd_true]).mean()),
+            "nll": float(-np.mean(np.log(p[np.arange(len(y)), y] + 1e-12))),
+            "brier": float(np.mean(np.sum((p - onehot) ** 2, axis=1))),
+            "ece": float(ece_score(conf, pred == y))}
+\end{lstlisting}
+\subsection*{5. Baselines}
+\begin{lstlisting}
+def mfcc_stats(x, n=20):
+    c = dct(x, type=2, axis=1, norm="ortho")[:, :n, :]          # (N, n, frames)
+    d = np.diff(c, axis=2)
+    return np.concatenate([c.mean(2), c.std(2), d.mean(2), d.std(2)], axis=1)
+
+
+MF = {s: mfcc_stats(X[s]) for s in SPLITS}
+mf_scaler = StandardScaler().fit(MF["train"])                    # training statistics only
+logreg_rows, logreg_models = [], {}
+for C in [0.01, 0.1, 1.0, 10.0]:
+    clf = LogisticRegression(C=C, max_iter=3000).fit(mf_scaler.transform(MF["train"]), Y["train"])
+    logreg_models[C] = clf
+    logreg_rows.append({"C": C, **evaluate(clf.decision_function(mf_scaler.transform(MF["val"])), Y["val"])})
+logreg_table = pd.DataFrame(logreg_rows).set_index("C")
+BEST_C = logreg_table.acc.idxmax()
+save_table(logreg_table.round(4), "tab_logreg")
+\end{lstlisting}
+\begin{lstlisting}
+MLP_CFGS = [make_cfg(model="mlp", hidden=256, layers=2, dropout=0.2, epochs=30, seed=s) for s in SEEDS]
+mlp_runs = run_many(MLP_CFGS)
+
+majority = int(np.bincount(Y["train"]).argmax())
+maj_logits = np.full((len(Y["val"]), len(CLASSES)), -10.0)
+maj_logits[:, majority] = 10.0
+
+
+def mean_sd(values):
+    return f"{np.mean(values):.4f} ± {np.std(values, ddof=1):.4f}" if len(values) > 1 else f"{values[0]:.4f}"
+
+
+def seed_table(runs, y=None):
+    """Mean ± SD over seeds of the validation metrics of a list of runs."""
+    y = Y["val"] if y is None else y
+    ms = [evaluate(r["val_logits"], y) for r in runs]
+    return {k: mean_sd([m[k] for m in ms]) for k in ms[0]}
+
+
+baseline_table = pd.DataFrame({
+    "majority class": {k: f"{v:.4f}" for k, v in evaluate(maj_logits, Y["val"]).items()},
+    f"logistic regression, MFCC stats (C={BEST_C})": {k: f"{v:.4f}" for k, v in logreg_rows[
+        list(logreg_table.index).index(BEST_C)].items() if k != "C"},
+    "MLP on spectrogram (3 seeds)": seed_table(mlp_runs),
+}).T
+save_table(baseline_table, "tab_baselines")
+\end{lstlisting}
+\subsection*{6. Training cost and a smoke test}
+\begin{lstlisting}
+def epoch_seconds(cfg, threads, n_batches=12):
+    """Time for one training epoch, extrapolated from n_batches timed steps after 3 warm-up steps."""
+    torch.set_num_threads(threads)
+    torch.manual_seed(0)
+    model, xb = build_model(cfg), torch.randn(cfg["batch"], cfg["n_mels"], 101)
+    opt, yb = make_optimizer(model, cfg), torch.randint(0, len(CLASSES), (cfg["batch"],))
+    model.train()
+    for i in range(3 + n_batches):
+        if i == 3:
+            t0 = time.perf_counter()
+        loss = F.cross_entropy(model(xb), yb)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    per_batch = (time.perf_counter() - t0) / n_batches
+    return per_batch * math.ceil(len(Y["train"]) / cfg["batch"])
+
+
+COST_MODELS = {
+    "ResCNN width 16 (default)": make_cfg(width=16),
+    "ResCNN width 32": make_cfg(width=32),
+    "CRNN width 32, GRU 64": make_cfg(model="crnn", width=32, hidden=64),
+    "MLP 2 x 256": make_cfg(model="mlp", hidden=256, layers=2),
+}
+cost_rows = []
+for name, cfg in COST_MODELS.items():
+    t4, t1 = epoch_seconds(cfg, 4), epoch_seconds(cfg, 1)
+    cost_rows.append({"model": name, "params": n_params(build_model(cfg)), "epoch s (4 threads)": round(t4, 1),
+                      "epoch s (1 thread)": round(t1, 1), "effective s / epoch with 4 workers": round(t1 / 4, 1),
+                      "15-epoch run, min (4 workers)": round(15 * t1 / 4 / 60, 1)})
+torch.set_num_threads(4)
+cost_table = pd.DataFrame(cost_rows).set_index("model")
+save_table(cost_table, "tab_cost", digits=1)
+\end{lstlisting}
+\begin{lstlisting}
+smoke = run_many([make_cfg(epochs=1, seed=0), make_cfg(model="crnn", epochs=1, seed=0),
+                  make_cfg(epochs=1, seed=0, noise_aug={"p": 0.8, "snr": [-5, 20]})])
+pd.DataFrame([summarize(r) for r in smoke], index=["ResCNN", "CRNN", "ResCNN + noise-aware"]).round(4)
+\end{lstlisting}
+\subsection*{7. Controlled tuning}
+\begin{lstlisting}
+GROUPS = {
+    "1. Input and architecture": {
+        "E1 normalization": [("per-utterance", {"norm": "utterance"}), ("none", {"norm": "none"})],
+        "E2 mel bands": [("64 bands", {"n_mels": 64})],
+        "E3 depth": [("2 blocks", {"n_blocks": 2}), ("4 blocks", {"n_blocks": 4})],
+        "E4 width": [("24 channels", {"width": 24}), ("32 channels", {"width": 32})],
+        "E5 initialization": [("Kaiming normal", {"init": "kaiming"}), ("Xavier uniform", {"init": "xavier"})],
+        "E6 activation": [("GELU", {"act": "gelu"}), ("SiLU", {"act": "silu"})],
+    },
+    "2. Optimization": {
+        "E7 optimizer": [("Adam (L2)", {"optimizer": "adam"}), ("SGD + Nesterov, lr 0.05", {"optimizer": "sgd",
+                                                                                            "lr": 0.05})],
+        "E8 learning rate": [("lr 3e-4", {"lr": 3e-4}), ("lr 3e-3", {"lr": 3e-3})],
+        "E9 LR schedule": [("constant", {"schedule": "constant"}), ("step", {"schedule": "step"}),
+                           ("one-cycle", {"schedule": "onecycle"})],
+        "E10 batch size": [("batch 64", {"batch": 64}), ("batch 256", {"batch": 256})],
+    },
+    "3. Regularization": {
+        "E11 dropout": [("dropout 0.2", {"dropout": 0.2})],
+        "E12 weight decay": [("weight decay 1e-3", {"weight_decay": 1e-3})],
+        "E13 augmentation": [("time shift ±10 frames", {"time_shift": 10}),
+                             ("SpecAugment (8 bands, 20 frames)", {"spec_freq": 8, "spec_time": 20}),
+                             ("both", {"time_shift": 10, "spec_freq": 8, "spec_time": 20})],
+        "E14 label smoothing": [("label smoothing 0.1", {"label_smoothing": 0.1})],
+    },
+}
+
+
+def val_acc(run):
+    return evaluate(run["val_logits"], Y["val"])["acc"]
+
+
+def with_seed(cfg, seed):
+    return {**cfg, "seed": seed}
+
+
+def tune_group(base, series):
+    """Screen, confirm and adopt one group of series. Returns (table, adopted changes, base runs)."""
+    base_runs = run_many([with_seed(base, s) for s in SEEDS])
+    b = np.array([val_acc(r) for r in base_runs])
+    mu, sd = b.mean(), b.std(ddof=1)
+    variants = [(name, lbl, ov) for name, vs in series.items() for lbl, ov in vs]
+    screen = run_many([with_seed({**base, **ov}, SEEDS[0]) for _, _, ov in variants])
+    cands = [v for v, r in zip(variants, screen) if val_acc(r) > mu + sd]
+    confirm = run_many([with_seed({**base, **ov}, s) for _, _, ov in cands for s in SEEDS[1:]])
+    rows, best = [{"series": "base", "variant": "base", "seeds": 3, "val acc": mean_sd(b),
+                   "Δ vs base": 0.0, "decision": f"threshold = base + 1 SD = {mu + sd:.4f}"}], {}
+    for (name, lbl, ov), r in zip(variants, screen):
+        accs = [val_acc(r)]
+        if (name, lbl, ov) in cands:
+            i = cands.index((name, lbl, ov))
+            accs += [val_acc(x) for x in confirm[2 * i:2 * i + 2]]
+        m = float(np.mean(accs))
+        if len(accs) == 1:
+            decision = "rejected at screening"
+        elif m > mu + sd:
+            decision = "passes"
+            if m > best.get(name, (None, -1))[1]:
+                best[name] = (ov, m, lbl)
+        else:
+            decision = "not confirmed"
+        rows.append({"series": name, "variant": lbl, "seeds": len(accs), "val acc": mean_sd(accs),
+                     "Δ vs base": m - mu, "decision": decision})
+    table = pd.DataFrame(rows)
+    adopted = {}
+    for name, (ov, m, lbl) in best.items():                # series order: E7 before E8, so SGD keeps its lr
+        where = (table.series == name) & (table.variant == lbl)
+        if set(ov) & set(adopted):
+            table.loc[where, "decision"] = "passes, but changes a setting adopted earlier in this group"
+            continue
+        adopted.update(ov)
+        table.loc[where, "decision"] = "ADOPTED"
+    return table, adopted, base_runs
+
+
+TUNING, BASES, base = {}, {}, dict(DEFAULT)
+for group, series in GROUPS.items():
+    table, adopted, base_runs = tune_group(base, series)
+    TUNING[group], BASES[group] = table, (base, base_runs)
+    print(f"{group}: adopted {adopted if adopted else 'nothing'}")
+    base = {**base, **adopted}
+FINAL = base
+FINAL_RUNS = run_many([with_seed(FINAL, s) for s in SEEDS])
+print("final configuration (changes from DEFAULT):", {k: v for k, v in FINAL.items() if DEFAULT[k] != v})
+print("final validation accuracy:", mean_sd([val_acc(r) for r in FINAL_RUNS]))
+\end{lstlisting}
+\begin{lstlisting}
+for k, (group, table) in enumerate(TUNING.items(), 1):
+    save_table(table, f"tab_tuning_{k}", index=False)
+    print(group)
+    display(table.style.format({"Δ vs base": "{:+.4f}"}).hide(axis="index"))
+\end{lstlisting}
+\begin{lstlisting}
+fig, ax = plt.subplots(figsize=(11, 6))
+plot_rows = pd.concat([t.assign(group=g) for g, t in TUNING.items()])
+plot_rows = plot_rows[plot_rows.series != "base"].iloc[::-1]
+colors = plot_rows.decision.map(lambda d: "#55A868" if d == "ADOPTED" else "#C44E52" if d == "not confirmed"
+                                else "#8C8C8C")
+ax.barh(plot_rows.series + ": " + plot_rows.variant, plot_rows["Δ vs base"], color=colors)
+ax.axvline(0, color="black", lw=0.8)
+ax.set(xlabel="validation accuracy − base mean of its group",
+       title="Tuning series (green = adopted, red = passed screening but not confirmed, gray = rejected)")
+plt.tight_layout()
+show("fig_tuning")
+\end{lstlisting}
+\begin{lstlisting}
+fig, axes = plt.subplots(1, 2, figsize=(13, 3.8))
+for (lbl, runs), color in zip([("DEFAULT (group 1 base)", BASES["1. Input and architecture"][1]),
+                               ("final configuration", FINAL_RUNS)], ["#8C8C8C", "#4C72B0"]):
+    for k, r in enumerate(runs):
+        h = pd.DataFrame(r["history"])
+        axes[0].plot(h.epoch, h.train_loss, color=color, alpha=0.8, label=lbl if k == 0 else None)
+        axes[0].plot(h.epoch, h.val_loss, color=color, ls="--", alpha=0.8)
+        axes[1].plot(h.epoch, h.val_acc, color=color, alpha=0.8, label=lbl if k == 0 else None)
+axes[0].set(title="Loss (solid = train, dashed = validation)", xlabel="epoch", ylabel="cross-entropy")
+axes[1].set(title="Validation accuracy", xlabel="epoch", ylabel="accuracy")
+axes[0].legend()
+axes[1].legend()
+plt.tight_layout()
+show("fig_learning_curves")
+\end{lstlisting}
+\subsection*{8. Architecture comparison and ablations}
+\begin{lstlisting}
+ARCH_CFGS = {
+    "CRNN": {**FINAL, "model": "crnn", "hidden": 64},
+    "ResCNN without residual connections": {**FINAL, "residual": False},
+}
+AUG_OFF = {k: 0 for k in ("time_shift", "spec_freq", "spec_time") if FINAL[k]}
+if AUG_OFF:
+    ARCH_CFGS["ResCNN without augmentation"] = {**FINAL, **AUG_OFF}
+arch_runs = run_many([with_seed(c, s) for c in ARCH_CFGS.values() for s in SEEDS])   # one call keeps all workers busy
+MODELS = {"ResCNN (final)": FINAL_RUNS}
+MODELS.update({name: arch_runs[k * len(SEEDS):(k + 1) * len(SEEDS)] for k, name in enumerate(ARCH_CFGS)})
+MODELS["MLP baseline"] = mlp_runs
+
+save_table(pd.DataFrame({name: {"parameters": runs[0]["params"], **seed_table(runs)} for name, runs in MODELS.items()}).T,
+           "tab_models_val")
+\end{lstlisting}
+\subsection*{9. Final test evaluation}
+\begin{lstlisting}
+def test_logits(run):
+    cfg = run["cfg"]
+    model = build_model(cfg)
+    model.load_state_dict(run["state"])
+    x = normalize(torch.from_numpy(np.load(feature_path("test", cfg["n_mels"]))), cfg["norm"], norm_stats(cfg["n_mels"]))
+    return predict(model, x)
+
+
+TEST_LOGITS = {name: [test_logits(r) for r in runs] for name, runs in MODELS.items()}
+TEST_LOGITS["logistic regression (MFCC stats)"] = [
+    logreg_models[BEST_C].decision_function(mf_scaler.transform(MF["test"]))]
+
+test_table = pd.DataFrame({name: {k: mean_sd([evaluate(z, Y["test"])[k] for z in zs])
+                                  for k in ("acc", "macro_f1", "far", "frr", "nll", "ece")}
+                           for name, zs in TEST_LOGITS.items()}).T
+save_table(test_table, "tab_test")
+\end{lstlisting}
+\begin{lstlisting}
+CLUSTERS_TEST = np.where(META["test"].word == SILENCE, META["test"].path, META["test"].speaker)
+
+
+def mean_correct(logit_list, y):
+    return np.mean([z.argmax(1) == y for z in logit_list], axis=0)
+
+
+def cluster_bootstrap_diff(a, b, clusters, n_boot=2000, seed=0):
+    """Accuracy difference a - b with a 95% interval from resampling whole clusters (speakers)."""
+    _, inv = np.unique(clusters, return_inverse=True)
+    sums, sizes = np.bincount(inv, a - b), np.bincount(inv)
+    rng = np.random.default_rng(seed)
+    picks = rng.integers(0, len(sizes), (n_boot, len(sizes)))
+    boots = sums[picks].sum(1) / sizes[picks].sum(1)
+    return (a - b).mean(), *np.percentile(boots, [2.5, 97.5])
+
+
+ref = mean_correct(TEST_LOGITS["ResCNN (final)"], Y["test"])
+boot_rows = []
+for other in [n for n in TEST_LOGITS if n != "ResCNN (final)"]:
+    d, lo, hi = cluster_bootstrap_diff(ref, mean_correct(TEST_LOGITS[other], Y["test"]), CLUSTERS_TEST)
+    boot_rows.append({"comparison": f"ResCNN (final) − {other}", "Δ accuracy": d, "95% CI low": lo,
+                      "95% CI high": hi, "significant": "yes" if lo > 0 or hi < 0 else "no"})
+save_table(pd.DataFrame(boot_rows).set_index("comparison").round(4), "tab_bootstrap")
+\end{lstlisting}
+\begin{lstlisting}
+cm = sum(confusion_matrix(Y["test"], z.argmax(1), labels=range(len(CLASSES)))
+         for z in TEST_LOGITS["ResCNN (final)"])
+cm_norm = cm / cm.sum(axis=1, keepdims=True)
+fig, axes = plt.subplots(1, 2, figsize=(14, 5.2), gridspec_kw={"width_ratios": [1.25, 1]})
+im = axes[0].imshow(cm_norm, cmap="Blues", vmin=0, vmax=1)
+axes[0].set_xticks(range(len(CLASSES)), CLASSES, rotation=60, ha="right")
+axes[0].set_yticks(range(len(CLASSES)), CLASSES)
+for i in range(len(CLASSES)):
+    for j in range(len(CLASSES)):
+        if cm_norm[i, j] >= 0.01:
+            axes[0].text(j, i, f"{cm_norm[i, j]:.2f}", ha="center", va="center", fontsize=7,
+                         color="white" if cm_norm[i, j] > 0.5 else "black")
+axes[0].set(title="ResCNN (final) on test, rows = true class (3 seeds pooled)", xlabel="predicted", ylabel="true")
+axes[0].grid(False)
+per_class = pd.DataFrame({name: [np.mean([(z.argmax(1)[Y["test"] == c] == c).mean() for z in TEST_LOGITS[name]])
+                                 for c in range(len(CLASSES))]
+                          for name in ["ResCNN (final)", "CRNN", "MLP baseline"]}, index=CLASSES)
+per_class.plot.barh(ax=axes[1], width=0.8)
+axes[1].set(xlabel="accuracy", xlim=(0.5, 1.0))
+axes[1].set_title("Test accuracy per class (mean over seeds)", pad=26)
+axes[1].legend(ncol=3, loc="lower center", bbox_to_anchor=(0.5, 1.0), frameon=False, fontsize=9)
+axes[1].invert_yaxis()
+plt.tight_layout()
+show("fig_test_classes")
+\end{lstlisting}
+\subsection*{10. Graduate extension: does the confidence stay honest under noise?}
+\begin{lstlisting}
+from scipy.optimize import minimize_scalar
+
+SNRS = [20, 10, 5, 0, -5]
+ENS_SEEDS = SEEDS + [7, 99]
+NOISE_AUG = {"p": 0.8, "snr": [-5, 20]}
+CLEAN_RUNS = run_many([with_seed(FINAL, s) for s in ENS_SEEDS])
+NA_RUNS = run_many([with_seed({**FINAL, "noise_aug": NOISE_AUG}, s) for s in ENS_SEEDS])
+(ART / "noisy").mkdir(exist_ok=True)
+
+
+def corrupted_features(split, noise_name, snr, seed):
+    """Log-mel features of one split with every clip corrupted by one noise type at one SNR (cached)."""
+    path = ART / "noisy" / f"{split}_{noise_name}_{snr}_{FINAL['n_mels']}.npy"
+    if path.exists():
+        return np.load(path, mmap_mode="r")
+    rng = np.random.default_rng(seed)
+    w, y = WAVES[split].astype(np.float32), LABELS[split]
+    seg = noise_split[noise_name][split].astype(np.float32)
+    crops = np.stack([seg[s:s + SR] for s in rng.integers(0, len(seg) - SR, len(w))])
+    speech = y != CLASS_ID[SILENCE]
+    w[speech] = mix_at_snr(w[speech], crops[speech], snr)
+    w[~speech] = crops[~speech] * rng.uniform(0.0, 1.0, (~speech).sum())[:, None]
+    feats = logmel(w, FINAL["n_mels"])
+    np.save(path, feats)
+    return feats
+
+
+def noisy_validation_features(seed=11):
+    path = ART / "noisy" / f"val_mixed_seen_{FINAL['n_mels']}.npy"
+    if path.exists():
+        return np.load(path, mmap_mode="r")
+    rng = np.random.default_rng(seed)
+    w, y = WAVES["val"].astype(np.float32), LABELS["val"]
+    for i in np.flatnonzero(y != CLASS_ID[SILENCE]):
+        seg = noise_split[SEEN_NOISE[rng.integers(len(SEEN_NOISE))]]["val"].astype(np.float32)
+        s = rng.integers(0, len(seg) - SR)
+        w[i] = mix_at_snr(w[i], seg[s:s + SR], rng.uniform(-5, 20))[0]
+    feats = logmel(w, FINAL["n_mels"])
+    np.save(path, feats)
+    return feats
+
+
+def logits_on(run, feats):
+    cfg = run["cfg"]
+    model = build_model(cfg)
+    model.load_state_dict(run["state"])
+    x = torch.from_numpy(np.array(feats, dtype=np.float32))   # copy, because the cached features are memory-mapped
+    return predict(model, normalize(x, cfg["norm"], norm_stats(cfg["n_mels"])))
+
+
+def fit_temperature(logits, y):
+    """Scalar T minimizing the NLL of softmax(logits / T), searched over log T in [-3, 3]."""
+    def nll(log_t):
+        z = logits / np.exp(log_t)
+        z = z - z.max(axis=1, keepdims=True)
+        return -np.mean(z[np.arange(len(y)), y] - np.log(np.exp(z).sum(axis=1)))
+    return float(np.exp(minimize_scalar(nll, bounds=(-3, 3), method="bounded").x))
+
+
+CONDITIONS = ["clean"] + [(n, s) for n in SEEN_NOISE + UNSEEN_NOISE for s in SNRS]
+COND_FEATS = {"clean": np.load(feature_path("test", FINAL["n_mels"]))}
+for k, (n, s) in enumerate(CONDITIONS[1:]):
+    COND_FEATS[(n, s)] = corrupted_features("test", n, s, seed=1000 + k)
+NOISY_VAL = noisy_validation_features()
+
+# logits of every run on every test condition, plus the two validation sets used for temperature scaling
+EXT = {}
+for kind, runs in (("clean", CLEAN_RUNS), ("na", NA_RUNS)):
+    for seed, r in zip(ENS_SEEDS, runs):
+        EXT[(kind, seed)] = {
+            "cond": {c: logits_on(r, f) for c, f in COND_FEATS.items()},
+            "T_clean": fit_temperature(r["val_logits"], Y["val"]),
+            "T_noisy": fit_temperature(logits_on(r, NOISY_VAL), Y["val"]),
+        }
+
+
+def log_mean_probs(logit_list):
+    """Log of the probabilities averaged over ensemble members, floored so the log stays finite."""
+    return np.log(np.clip(np.mean([softmax_np(z) for z in logit_list], axis=0), 1e-12, None))
+
+
+ENS_T = {kind: fit_temperature(log_mean_probs([r["val_logits"] for r in runs]), Y["val"])
+         for kind, runs in (("clean", CLEAN_RUNS), ("na", NA_RUNS))}
+T_TABLE = pd.DataFrame({f"{k} seed {s}": {"T (clean val)": v["T_clean"], "T (noisy val)": v["T_noisy"]}
+                        for (k, s), v in EXT.items()}).T
+for kind, t in ENS_T.items():
+    T_TABLE.loc[f"{kind} ensemble, 5 seeds"] = [t, np.nan]
+save_table(T_TABLE.round(3), "tab_temperature", digits=3)
+\end{lstlisting}
+\begin{lstlisting}
+clip_rows = []
+speech_mask = LABELS["test"] != CLASS_ID[SILENCE]
+for k, (n, s) in enumerate(CONDITIONS[1:]):
+    rng = np.random.default_rng(1000 + k)                      # same seed and crops as corrupted_features
+    w = WAVES["test"].astype(np.float32)
+    seg = noise_split[n]["test"].astype(np.float32)
+    crops = np.stack([seg[i:i + SR] for i in rng.integers(0, len(seg) - SR, len(w))])
+    sp, nc = w[speech_mask], crops[speech_mask]
+    ps, pn = np.mean(sp ** 2, axis=1) + 1e-8, np.mean(nc ** 2, axis=1) + 1e-8
+    mixed = mix_at_snr(sp, nc, s)
+    raw = sp + np.sqrt(ps / (pn * 10.0 ** (s / 10.0)))[:, None] * nc   # the same mix before clipping
+    clipped = (raw < -32768) | (raw > 32767)
+    shift = 10 * np.log10(ps / (np.mean((mixed - sp) ** 2, axis=1) + 1e-8)) - s
+    clip_rows.append({"SNR (dB)": s, "clips with any clipping": clipped.any(axis=1).mean(),
+                      "samples clipped": clipped.mean(), "mean SNR shift (dB)": shift.mean(),
+                      "clips shifted > 0.5 dB": (np.abs(shift) > 0.5).mean(), "max shift (dB)": shift.max()})
+CLIP_TABLE = (pd.DataFrame(clip_rows).groupby("SNR (dB)", sort=False)
+              .agg({"clips with any clipping": "mean", "samples clipped": "mean", "mean SNR shift (dB)": "mean",
+                    "clips shifted > 0.5 dB": "mean", "max shift (dB)": "max"}))
+print(CLIP_TABLE.round(4).to_string())
+\end{lstlisting}
+\begin{lstlisting}
+def method_probs(method, cond):
+    """List of probability arrays (one per seed, or one for an ensemble) of a method on one test condition."""
+    if method == "Clean CNN, uncalibrated":
+        return [softmax_np(EXT[("clean", s)]["cond"][cond]) for s in SEEDS]
+    if method == "Clean CNN + TS (clean val)":
+        return [softmax_np(EXT[("clean", s)]["cond"][cond] / EXT[("clean", s)]["T_clean"]) for s in SEEDS]
+    if method == "Clean CNN + TS (noisy val)":
+        return [softmax_np(EXT[("clean", s)]["cond"][cond] / EXT[("clean", s)]["T_noisy"]) for s in SEEDS]
+    if method == "Noise-aware CNN + TS (clean val)":
+        return [softmax_np(EXT[("na", s)]["cond"][cond] / EXT[("na", s)]["T_clean"]) for s in SEEDS]
+    kind = ENSEMBLES[method]
+    return [softmax_np(log_mean_probs([EXT[(kind, s)]["cond"][cond] for s in ENS_SEEDS]) / ENS_T[kind])]
+
+
+ENSEMBLES = {"Deep ensemble + TS, 5 clean CNNs": "clean", "Deep ensemble + TS, 5 noise-aware CNNs": "na"}
+METHODS = ["Clean CNN, uncalibrated", "Clean CNN + TS (clean val)", "Clean CNN + TS (noisy val)",
+           "Noise-aware CNN + TS (clean val)", *ENSEMBLES]
+
+
+def prob_metrics(p, y):
+    pred, conf = p.argmax(1), p.max(1)
+    return {"acc": float((pred == y).mean()), "confidence": float(conf.mean()),
+            "ece": float(ece_score(conf, pred == y)),
+            "nll": float(-np.mean(np.log(p[np.arange(len(y)), y] + 1e-12))),
+            "brier": float(np.mean(np.sum((p - np.eye(len(CLASSES))[y]) ** 2, axis=1)))}
+
+
+rows = []
+for m in METHODS:
+    for cond in CONDITIONS:
+        for p in method_probs(m, cond):
+            noise_name, snr = ("clean", "clean") if cond == "clean" else cond
+            group = "clean" if cond == "clean" else "seen" if noise_name in SEEN_NOISE else "unseen"
+            rows.append({"method": m, "noise": noise_name, "group": group, "snr": snr, **prob_metrics(p, Y["test"])})
+EXT_ROWS = pd.DataFrame(rows)
+EXT_TABLE = (EXT_ROWS.groupby(["method", "group", "snr"], sort=False)[["acc", "confidence", "ece", "nll", "brier"]]
+             .mean().assign(gap=lambda t: t.confidence - t.acc))
+save_table(EXT_TABLE[EXT_TABLE.index.get_level_values("snr").isin(["clean", 0, -5])].round(4), "tab_ext_summary")
+\end{lstlisting}
+\begin{lstlisting}
+per_noise = EXT_ROWS[EXT_ROWS.snr == 0].groupby(["method", "noise"], sort=False)[["acc", "confidence"]].mean()
+per_noise["gap"] = per_noise.confidence - per_noise.acc
+NOISE_ORDER = SEEN_NOISE + UNSEEN_NOISE
+display(save_table(per_noise.acc.unstack()[NOISE_ORDER].reindex(METHODS).round(3).rename_axis(columns="accuracy, 0 dB"),
+                   "tab_noise_acc", digits=3))
+save_table(per_noise.gap.unstack()[NOISE_ORDER].reindex(METHODS).round(3).rename_axis(columns="confidence − accuracy, 0 dB"),
+           "tab_noise_gap", digits=3)
+\end{lstlisting}
+\begin{lstlisting}
+speech = Y["test"] != CLASS_ID[SILENCE]
+
+
+def silence_share(kind, cond):
+    return np.mean([(EXT[(kind, s)]["cond"][cond].argmax(1)[speech] == CLASS_ID[SILENCE]).mean() for s in SEEDS])
+
+
+save_table(pd.DataFrame({(name, f"{snr} dB"): {"clean audio": silence_share(kind, "clean"),
+                                    **{n: silence_share(kind, (n, snr)) for n in NOISE_ORDER}}
+              for kind, name in (("clean", "clean CNN"), ("na", "noise-aware CNN")) for snr in (0, -5)}).T.round(3), "tab_silence", digits=3)
+\end{lstlisting}
+\begin{lstlisting}
+fig, axes = plt.subplots(3, 2, figsize=(13, 11), sharex=True)
+palette = dict(zip(METHODS, ["#8C8C8C", "#4C72B0", "#8172B3", "#55A868", "#DD8452", "#C44E52"]))
+xs = ["clean"] + SNRS
+for col, group in enumerate(["seen", "unseen"]):
+    for m in METHODS:
+        t = EXT_TABLE.loc[m]
+        vals = [t.loc[("clean", "clean")]] + [t.loc[(group, s)] for s in SNRS]
+        for row, metric in enumerate(["acc", "ece", "gap"]):
+            axes[row, col].plot(range(len(xs)), [v[metric] for v in vals], marker="o", color=palette[m],
+                                label=m, ls="--" if "uncalibrated" in m else "-")
+    axes[0, col].set_title(f"{group} noise types")
+for row, lbl in enumerate(["accuracy", "expected calibration error", "mean confidence − accuracy"]):
+    axes[row, 0].set_ylabel(lbl)
+axes[2, 0].axhline(0, color="black", lw=0.8)
+axes[2, 1].axhline(0, color="black", lw=0.8)
+for ax in axes[2]:
+    ax.set_xticks(range(len(xs)), ["clean"] + [f"{s} dB" for s in SNRS])
+    ax.set_xlabel("signal-to-noise ratio")
+axes[0, 1].legend(fontsize=8, loc="lower left")
+plt.tight_layout()
+show("fig_noise_snr")
+\end{lstlisting}
+\begin{lstlisting}
+def pooled(method, group, snr):
+    """Concatenate predictions over the noise types of a group (first seed for single models)."""
+    names = SEEN_NOISE if group == "seen" else UNSEEN_NOISE
+    return np.concatenate([method_probs(method, (n, snr))[0] for n in names]), np.tile(Y["test"], len(names))
+
+
+def risk_coverage(p, y):
+    conf, correct = p.max(1), p.argmax(1) == y
+    err = 1.0 - correct[np.argsort(-conf)]
+    risk = np.cumsum(err) / np.arange(1, len(err) + 1)
+    return np.arange(1, len(err) + 1) / len(err), risk
+
+
+SHOW = ["Clean CNN + TS (clean val)", "Clean CNN + TS (noisy val)", "Noise-aware CNN + TS (clean val)",
+        "Deep ensemble + TS, 5 clean CNNs"]
+fig, axes = plt.subplots(2, 4, figsize=(16, 7.5))
+bins = np.linspace(0, 1, 11)
+for j, m in enumerate(SHOW):
+    p, y = pooled(m, "unseen", 0)
+    conf, correct = p.max(1), p.argmax(1) == y
+    idx = np.clip(np.digitize(conf, bins) - 1, 0, 9)
+    acc_b = [correct[idx == b].mean() if (idx == b).any() else np.nan for b in range(10)]
+    axes[0, j].bar(bins[:-1] + 0.05, acc_b, width=0.1, color=palette[m], edgecolor="white")
+    axes[0, j].plot([0, 1], [0, 1], color="black", lw=0.8)
+    axes[0, j].set(title=f"{m}\nunseen noise, 0 dB", xlabel="confidence", ylabel="accuracy", xlim=(0, 1),
+                   ylim=(0, 1))
+aurc_rows = []
+for col, (group, snr) in enumerate([("seen", 5), ("unseen", 5), ("seen", 0), ("unseen", 0)]):
+    for m in METHODS:
+        p, y = pooled(m, group, snr)
+        cov, risk = risk_coverage(p, y)
+        keep = cov >= 0.01
+        axes[1, col].plot(cov[keep], risk[keep], color=palette[m], label=m, ls="--" if "uncalibrated" in m else "-")
+        aurc_rows.append({"method": m, "condition": f"{group}, {snr} dB", "AURC": risk.mean(),
+                          "error at 100% coverage": risk[-1], "error at 80% coverage": risk[int(0.8 * len(risk)) - 1]})
+    axes[1, col].set(title=f"Risk-coverage, {group} noise, {snr} dB", xlabel="coverage", ylabel="error among kept")
+axes[1, 0].legend(fontsize=7)
+plt.tight_layout()
+show("fig_reliability_risk")
+save_table(pd.DataFrame(aurc_rows).pivot(index="method", columns="condition", values="AURC").reindex(METHODS).round(4),
+           "tab_aurc")
+\end{lstlisting}
+\begin{lstlisting}
+def bootstrap_metric_diff(pa, pb, y, clusters, metric, n_boot=1000, seed=0):
+    """Difference metric(a) - metric(b) with a 95% interval from resampling whole clusters."""
+    ids, inv = np.unique(clusters, return_inverse=True)
+    members = [np.flatnonzero(inv == k) for k in range(len(ids))]
+    rng = np.random.default_rng(seed)
+    point = prob_metrics(pa, y)[metric] - prob_metrics(pb, y)[metric]
+    boots = []
+    for _ in range(n_boot):
+        idx = np.concatenate([members[k] for k in rng.integers(0, len(ids), len(ids))])
+        boots.append(prob_metrics(pa[idx], y[idx])[metric] - prob_metrics(pb[idx], y[idx])[metric])
+    return point, *np.percentile(boots, [2.5, 97.5])
+
+
+BASELINE = "Clean CNN + TS (clean val)"
+sig_rows = []
+for group in ["seen", "unseen"]:
+    n_types = len(SEEN_NOISE if group == "seen" else UNSEEN_NOISE)
+    clusters = np.tile(CLUSTERS_TEST.astype(str), n_types)   # one speaker = one cluster across noise types
+    pb, y = pooled(BASELINE, group, 0)
+    for m in ["Clean CNN + TS (noisy val)", "Noise-aware CNN + TS (clean val)", "Deep ensemble + TS, 5 clean CNNs"]:
+        pa, _ = pooled(m, group, 0)
+        for metric in ["acc", "ece"]:
+            d, lo, hi = bootstrap_metric_diff(pa, pb, y, clusters, metric)
+            sig_rows.append({"group": group, "comparison": f"{m} − baseline", "metric": metric, "Δ": d,
+                             "95% CI low": lo, "95% CI high": hi,
+                             "significant": "yes" if lo > 0 or hi < 0 else "no"})
+save_table(pd.DataFrame(sig_rows).round(4), "tab_ext_bootstrap", index=False)
+\end{lstlisting}

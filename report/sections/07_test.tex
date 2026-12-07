@@ -1,0 +1,49 @@
+\section{Final test evaluation}
+\label{sec:test}
+
+The test set is used here for the first time. Every model is frozen: the configurations, the kept checkpoints, and
+the logistic-regression $C$ were all chosen on validation.
+
+\begin{table}[H]
+\centering\footnotesize
+\caption{Test results (mean $\pm$ s.d.\ over 3 seeds, logistic regression is deterministic).}
+\label{tab:test}
+\tabin{tab_test}
+\end{table}
+
+\begin{table}[H]
+\centering\footnotesize
+\caption{Cluster bootstrap over speakers: test accuracy of the final ResCNN minus each other model, with 95\%
+intervals.}
+\label{tab:bootstrap}
+\tabin{tab_bootstrap}
+\end{table}
+
+\paragraph{Results.}
+The final ResCNN reaches \textbf{97.1\% $\pm$ 0.1} test accuracy, with a macro-F1 of 0.971, a false-accept rate of
+3.4\%, and a false-reject rate of 0.9\% (Table~\ref{tab:test}). It beats the CRNN by 1.5 points (95\% interval 1.0 to
+2.0), the MLP by 13.1 points, and logistic regression by 39.1 points (Table~\ref{tab:bootstrap}). The MLP sees the same
+40-band log-mel spectrogram as the CNN, only with global instead of per-utterance normalization. That choice was worth
+0.4 points for the CNN (Table~\ref{tab:tuning1}), so almost all of the gap comes from the model and its training
+rather than from the input features.
+
+The ablations confirm the validation picture. Without residual connections, test accuracy is 0.2 points higher than
+the final model, and the interval (0.05 to 0.4 points) excludes zero, so at 4 blocks the skip connections do not
+help. Without SpecAugment, accuracy differs by 0.1 points with an interval that includes zero. SpecAugment passed the
+adoption rule, and the skip connections were part of the design from the start, yet neither adds accuracy on new
+speakers.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{fig_test_classes}
+\caption{Left: confusion matrix of the final ResCNN on test (rows are true classes, 3 seeds pooled). Right: test
+accuracy per class for the ResCNN, the CRNN, and the MLP.}
+\label{fig:testclasses}
+\end{figure}
+
+Figure~\ref{fig:testclasses} shows where the errors are. \cls{_unknown_} (93\%) and \emph{down} (94\%) are the
+weakest classes, and the largest confusions are between acoustically close words, such as \emph{down} and \emph{no},
+\emph{on} and \emph{off}, and \emph{go} with \cls{_unknown_}. \emph{Stop} and \cls{_silence_} are recognized almost
+perfectly. The CRNN loses most against the ResCNN on \cls{_silence_} (90\% against 100\%), then on \emph{off} and
+\cls{_unknown_}, and the MLP is weakest on
+\emph{go}, \emph{no}, and \cls{_unknown_}.

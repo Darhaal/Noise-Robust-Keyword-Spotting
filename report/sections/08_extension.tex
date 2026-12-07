@@ -1,0 +1,191 @@
+\section{Graduate extension: does the confidence stay honest under noise?}
+\label{sec:extension}
+
+\paragraph{Question.}
+When the audio becomes noisy, does the model's confidence drop together with its accuracy, or does the model stay
+confident and wrong? Can noise-aware training, recalibration, or an ensemble keep the confidence honest, also for
+noise types never heard in training? A keyword spotter needs honest confidence because the natural safeguard of a
+device, asking the user to repeat a command when the model is unsure, works only if low confidence marks the likely
+errors. Calibration is known to degrade under dataset shift \citep{ovadia2019}, and this extension measures how
+badly for a realistic shift in keyword spotting and which remedy works.
+
+\subsection{Setup}
+
+\paragraph{Corrupted test sets.}
+For each of the 6 noise types and each SNR in $\{20, 10, 5, 0, -5\}$~dB, every test speech clip (commands and
+\cls{_unknown_}) is mixed with a random crop of that noise type's \emph{test} segment at the given SNR, in the spirit
+of common-corruption benchmarks \citep{hendrycks2019}. Every \cls{_silence_} clip is replaced by a crop of the same
+noise at a random volume, so the silence class also contains the new noise. The SNR is set from the power of the whole
+padded clip. Crops and volumes are seeded, so all models see identical inputs. Results are averaged over the 4
+\emph{seen} and the 2 \emph{unseen} noise types separately.
+
+\paragraph{Noisy validation set.}
+Used only to fit one temperature. Every validation speech clip is mixed with a random seen noise type, from the
+\emph{validation} segments, at an SNR drawn uniformly from $-5$ to 20~dB.
+
+\paragraph{Methods.}
+Table~\ref{tab:methods} lists the 6 methods. Temperature scaling (TS) \citep{guo2017} divides the logits by one
+scalar $T>0$ fitted by minimizing validation NLL. It changes the confidence but never the predicted class. The deep
+ensembles \citep{lakshminarayanan2017} average the probabilities of 5 seeds (the 3 usual seeds plus 7 and 99), and TS
+is applied to the log of the averaged probabilities. Single-model results are averaged over 3 seeds.
+
+\begin{table}[H]
+\centering\small
+\caption{Methods compared in the extension. All CNNs use the final configuration of Section~\ref{sec:tuning}.}
+\label{tab:methods}
+\begin{tabularx}{\textwidth}{lXl}
+\toprule
+Method & Training audio & $T$ fitted on \\
+\midrule
+Clean CNN, uncalibrated & clean & none \\
+\textbf{Clean CNN + TS (clean val)}, the baseline & clean & clean validation \\
+Clean CNN + TS (noisy val) & clean & noisy validation \\
+Noise-aware CNN + TS (clean val) & 80\% of speech clips mixed with seen noise, SNR $\sim U(-5, 20)$~dB & clean validation \\
+Deep ensemble + TS, 5 clean CNNs & clean & clean validation \\
+Deep ensemble + TS, 5 noise-aware CNNs & as the noise-aware CNN & clean validation \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The ensembles are temperature-scaled as well, because the final configuration uses label smoothing. Label smoothing
+trains every member to put about 0.9 on the true class \citep{muller2019}, so the raw probabilities are too flat on
+clean data, and averaging the members does not fix that \citep{rahaman2021}. Without scaling, the ensembles would
+start the comparison with a handicap that has nothing to do with noise. The fitted temperatures confirm this
+(Table~\ref{tab:temperature}): every model needs $T$ between 0.53 and 0.58 on clean validation, so all raw
+probabilities had to be sharpened.
+
+\begin{table}[H]
+\centering\footnotesize
+\caption{Fitted temperatures. $T<1$ sharpens the probabilities.}
+\label{tab:temperature}
+\tabin{tab_temperature}
+\end{table}
+
+\paragraph{Metrics.}
+Accuracy, mean confidence (the probability of the predicted class), the \emph{gap} between mean confidence and
+accuracy (positive means overconfident), ECE, NLL, and Brier score. For selective prediction, the
+\textbf{risk-coverage curve} sorts clips from most to least confident and gives the error rate among the clips the
+model keeps \citep{geifman2017}. Its area, AURC, is low when confidence ranks the errors last.
+
+\subsection{Results}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{fig_noise_snr}
+\caption{Accuracy (top), ECE (middle), and mean confidence minus accuracy (bottom) against SNR, for seen (left) and
+unseen (right) noise types.}
+\label{fig:noisesnr}
+\end{figure}
+
+\begin{table}[H]
+\centering\footnotesize
+\caption{Clean audio, 0~dB, and $-5$~dB, averaged over the noise types of each group.}
+\label{tab:extsummary}
+\tabin{tab_ext_summary}
+\end{table}
+
+\paragraph{A clean-trained CNN stays confident and wrong.}
+Temperature scaling on clean validation makes the clean CNN almost perfectly calibrated on clean audio (ECE 0.007).
+Under noise the picture changes (Figure~\ref{fig:noisesnr}, Table~\ref{tab:extsummary}). On the seen noise types at
+0~dB, accuracy drops to 44.9\% while mean confidence is 78.4\%, an overconfidence of 33 points. At $-5$~dB, accuracy
+falls further to 19.3\%, but confidence \emph{rises} to 85.4\%. Calibrating on clean data makes this worse, not better:
+the uncalibrated model is underconfident on clean audio, so the sharpening that fixes clean audio pushes the noisy
+predictions further up.
+
+\paragraph{The errors are confident silence.}
+The errors are not random (Table~\ref{tab:silence}). The \cls{_silence_} class is trained on crops of the seen noise
+types, and the clean CNN labels 66--76\% of the speech clips in the exercise bike, the running tap, and white noise as
+\cls{_silence_} at 0~dB, and 97--99\% at $-5$~dB. The clip as a whole looks like the noise the model learned to call
+silence, and the word inside it is ignored. For a keyword spotter, these are missed commands that the model is sure
+about. The noise-aware CNN sends at most 3.6\% of the speech to \cls{_silence_}.
+
+\begin{table}[H]
+\centering\footnotesize
+\caption{Share of speech clips (commands and \cls{_unknown_}) labeled \cls{_silence_}, mean over 3 seeds. The first
+four noise types are seen in training.}
+\label{tab:silence}
+\tabin{tab_silence}
+\end{table}
+
+\paragraph{Recalibration and clean ensembles do not fix it.}
+A temperature fitted on noisy validation data is close to 1 ($T$ = 0.91 to 0.93 for the 3 seeds). At 0~dB it lowers ECE on the seen types
+(0.35 to 0.28) but raises it on the unseen types (0.066 to 0.103), and it raises clean ECE from 0.007 to about 0.08,
+because one temperature has to serve clean and noisy inputs at once. An ensemble of 5 clean CNNs is the most accurate model on clean
+audio (97.5\%) but even more overconfident on the seen types under noise, with 41.8\% accuracy at 79.3\% confidence
+at 0~dB.
+The bootstrap in Table~\ref{tab:extboot} confirms that both effects are real.
+
+\paragraph{Noise-aware training largely restores accuracy and calibration.}
+With 80\% of the training speech mixed with seen noise, the CNN keeps 89.4\% accuracy at 0~dB on the seen types and
+87.2\% on the unseen ones, its mean confidence stays within 2 points of its accuracy, and its ECE is about
+0.04 for both groups. At $-5$~dB on the seen types
+the gap is still only 3.3 points (81.4\% accuracy, 84.6\% confidence). The cost is 1.2 points of clean accuracy
+(95.9\% against 97.1\%), and its clean ECE stays low (0.013). An ensemble of 5 noise-aware CNNs is the best method at 0 and
+$-5$~dB, with ECE 0.033 on the seen and 0.041 on the unseen types at 0~dB.
+
+\begin{table}[H]
+\centering\footnotesize
+\caption{Cluster bootstrap over speakers at 0~dB, pooled over the noise types of each group: each method minus the
+baseline (Clean CNN + TS on clean validation), seed 17 for single models.}
+\label{tab:extboot}
+\tabin{tab_ext_bootstrap}
+\end{table}
+
+\paragraph{Seen and unseen noise.}
+The seen/unseen split mixes novelty with the design of the \cls{_silence_} class (Tables~\ref{tab:noiseacc}
+and~\ref{tab:noisegap}). For the clean CNN at 0~dB, the unseen types are easier than the seen ones (73.3\% against
+44.9\%), because speech in a seen noise type sounds like the noise that \cls{_silence_} was trained on. The exercise
+bike, the running tap, and white noise cut its accuracy to 29--36\%, while pink noise, also a steady broadband hiss,
+leaves 83.3\%. The dishes recording is the exception among the seen types (79.8\% accuracy, 7\% of the speech labeled
+\cls{_silence_}). For the noise-aware CNN, the unseen types score 2.2 points lower (87.2\% against 89.4\% on the seen
+types). With only 2 unseen recordings, this gap cannot be separated from differences in difficulty between recordings. The cat recording is its hardest type (83.8\%), and pink noise, unseen but also a steady hiss like
+white noise, is among its easiest (90.5\%).
+
+\begin{table}[H]
+\centering\footnotesize
+\caption{Accuracy at 0~dB per noise type (the first four are seen in training).}
+\label{tab:noiseacc}
+\tabin{tab_noise_acc}
+\end{table}
+
+\begin{table}[H]
+\centering\footnotesize
+\caption{Mean confidence minus accuracy at 0~dB per noise type.}
+\label{tab:noisegap}
+\tabin{tab_noise_gap}
+\end{table}
+
+\paragraph{Reliability and selective prediction.}
+Figure~\ref{fig:reliability} shows the reliability diagrams at 0~dB on the unseen types and the risk-coverage curves.
+The bars of the clean CNN with clean-validation TS lie below the diagonal, the sign of overconfidence, while the
+noisy-validation temperature lifts them above it. The noise-aware CNN's bars are closer to the diagonal than the
+baseline's above 0.6 confidence, but lie above it below 0.4.
+Confidence also ranks the errors much better after noise-aware training. On the seen types at 0~dB, the AURC drops
+from 0.42 for the baseline to 0.020 for the noise-aware CNN and 0.016 for the noise-aware ensemble
+(Table~\ref{tab:aurc}). The noise-aware ensemble has the lowest AURC in all four conditions.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{fig_reliability_risk}
+\caption{Top: reliability diagrams at 0~dB on the unseen noise types (first seed for single models). Bottom:
+risk-coverage curves (error among the kept clips), starting at 1\% coverage.}
+\label{fig:reliability}
+\end{figure}
+
+\begin{table}[H]
+\centering\footnotesize
+\caption{Area under the risk-coverage curve, pooled over the noise types of each group (first seed for single
+models, lower is better).}
+\label{tab:aurc}
+\tabin{tab_aurc}
+\end{table}
+
+\subsection{What the extension shows}
+
+The answer to the question depends on the training data, not on the calibration method. A clean-trained keyword
+spotter does not lower its confidence in step with its accuracy as noise grows. Its confidence falls far more slowly
+than its accuracy, and from 0 to $-5$~dB it even becomes \emph{more} confident on the noise types it has learned to
+call silence, so its confidence cannot warn the user. Both fixes that keep the clean training data fail. A
+temperature fitted on noisy data trades seen against unseen noise, and an ensemble of clean models shares the same
+blind spot. Training with noise removes the blind spot, keeps the confidence within a few points of the accuracy down
+to $-5$~dB, and generalizes to the two unseen noise types at a cost of about 2 points of accuracy at 0~dB.

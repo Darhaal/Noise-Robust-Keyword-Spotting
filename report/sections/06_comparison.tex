@@ -1,0 +1,33 @@
+\section{Architecture comparison and ablations}
+\label{sec:comparison}
+
+Every new model in this section uses the final training settings and 3 seeds, so the comparison is controlled.
+\begin{itemize}
+  \item \textbf{CRNN} replaces the residual CNN with two convolution blocks of the same width (32 channels) plus a
+        bidirectional GRU with 64 hidden units. It reuses the training settings tuned for the ResCNN and was not
+        tuned on its own.
+  \item \textbf{Ablation: no residual connections.} The final ResCNN with the skip connections removed.
+  \item \textbf{Ablation: no augmentation.} The final ResCNN without SpecAugment, the only augmentation that tuning
+        adopted.
+\end{itemize}
+The MLP baseline from Section~\ref{sec:baselines} is listed for reference. It has its own settings, so it is not a
+controlled comparison.
+
+\begin{table}[H]
+\centering\footnotesize
+\caption{Architecture comparison and ablations on validation (mean $\pm$ s.d.\ over 3 seeds).}
+\label{tab:modelsval}
+\tabin{tab_models_val}
+\end{table}
+
+On validation (Table~\ref{tab:modelsval}), the CRNN trails the ResCNN by 0.9 points with 31\% more parameters. A
+GRU over time adds little here, because a one-second word is short enough for a few pooled convolutions to cover it.
+Because the CRNN was not tuned separately, this result holds for these settings and this compute budget, not for
+CRNNs in general.
+Both ablations land within one seed standard deviation of the final model or above it, so neither the skip
+connections nor SpecAugment earn their place on validation. The test set in the next section gives the same answer
+with more clips.
+
+All ResCNN variants have a validation ECE near 0.10, far above the MLP. This is the effect of label smoothing, which
+trains the network to put about 0.9 on the true class, so its raw confidence stays below its accuracy. The extension
+(Section~\ref{sec:extension}) corrects this with temperature scaling and keeps the uncalibrated model as a reference.

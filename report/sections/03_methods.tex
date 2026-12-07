@@ -1,0 +1,79 @@
+\section{Models, training, and evaluation}
+\label{sec:methods}
+
+\subsection{Models}
+\label{sec:models}
+
+\begin{itemize}
+  \item \textbf{ResCNN}, the main model, in the style of \emph{res8} \citep{tang2018}. A $3\times3$ convolution and
+        $4\times3$ average pooling shrink the spectrogram, then residual blocks \citep{he2016} of two $3\times3$
+        convolutions with batch normalization follow, then global average pooling and a linear layer. Width, depth,
+        activation, and the residual connections are configurable, so the tuning series and the ablations use one
+        class. The starting width is 16 channels, close to \emph{res8-narrow}, because on this laptop CPU a width of 32
+        trains about 2.5 times as slowly (Table~\ref{tab:cost}). The final model has width 32 and 4 blocks
+        (74,988 parameters).
+  \item \textbf{CRNN}, for the architecture comparison, in the spirit of \citet{arik2017}. Two convolution blocks
+        shrink the frequency axis, a bidirectional GRU with 64 hidden units reads the 101 frames, and its outputs are
+        averaged over time (97,964 parameters).
+  \item \textbf{MLP}, a baseline. Two hidden layers of 256 units with dropout 0.2 see the flattened spectrogram, so
+        the model has no notion of local time-frequency patterns (1,103,372 parameters).
+  \item \textbf{Logistic regression}, a baseline on 80 MFCC statistics: 20 MFCCs (a DCT of the log-mel spectrogram)
+        summarized by their mean and standard deviation over time, plus the same statistics of their frame-to-frame
+        differences. This summary throws away the order of the sounds inside the word.
+\end{itemize}
+
+\subsection{Training}
+\label{sec:training}
+
+Every run is described by one configuration dictionary, and every tuning variant changes one factor of the base. The starting
+configuration trains the ResCNN with AdamW \citep{loshchilov2019} (learning rate $10^{-3}$, weight decay $10^{-4}$),
+a cosine learning-rate schedule, batch size 128, and cross-entropy loss for at most 15 epochs.
+\begin{itemize}
+  \item \textbf{Normalization} happens inside the loop: \code{global} uses per-band mean and standard deviation from
+        the training set, \code{utterance} standardizes each clip on its own, and \code{none} keeps the raw values.
+  \item \textbf{Augmentation} works on the spectrogram: a random time shift of up to a set number of frames, and
+        SpecAugment masks of mel bands and frames \citep{park2019}.
+  \item \textbf{Noise-aware training} (only in the extension) mixes training speech with a random crop of a seen
+        noise type at a random SNR, then recomputes the log-mel features for that batch.
+  \item \textbf{Model selection and early stopping.} After every epoch the model is scored on the validation set. The
+        checkpoint with the best validation accuracy is kept (ties go to the lower validation loss), and training
+        stops after 5 epochs without improvement.
+\end{itemize}
+
+\paragraph{Compute.}
+Everything runs on a 4-core laptop CPU. Four runs train in parallel, one thread each, and the convolutions use the
+\code{channels\_last} memory layout, which made them about 1.6 times faster in a separate timing test. Table~\ref{tab:cost} gives the estimated
+cost per epoch, extrapolated from 12 timed batches. Every finished run is cached under a hash of its configuration, so a repeated configuration is never
+trained twice. The whole study, 81 runs, took about 37 hours.
+
+\begin{table}[H]
+\centering\footnotesize
+\caption{Estimated training cost per epoch, extrapolated from 12 timed batches after 3 warm-up steps, with 4 threads in one process and with 1 thread (as each of the 4
+parallel workers runs).}
+\label{tab:cost}
+\tabin{tab_cost}
+\end{table}
+
+\subsection{Metrics}
+\label{sec:metrics}
+
+\begin{itemize}
+  \item \textbf{Accuracy} over the 12 classes is the main metric. \textbf{Macro-F1} weights every class equally.
+  \item \textbf{False-accept rate (FAR)}: the share of \cls{_unknown_} and \cls{_silence_} clips that the model labels
+        as a command. On a device this is a false trigger.
+  \item \textbf{False-reject rate (FRR)}: the share of command clips that the model labels \cls{_unknown_} or
+        \cls{_silence_}, a missed command.
+  \item \textbf{Calibration}: negative log-likelihood (NLL), Brier score, and expected calibration error (ECE) with
+        15 equal-width confidence bins \citep{naeini2015, guo2017}. ECE is the average gap between confidence and
+        accuracy, weighted by the share of clips in each bin. The mean confidence minus accuracy shows the direction of the
+        error, but over- and underconfident clips can cancel in it, so it is always read together with ECE.
+\end{itemize}
+
+\paragraph{Significance.}
+Clips of one speaker are not independent, so differences between models are tested with a \textbf{cluster
+bootstrap over speakers} \citep{efron1993}: whole speakers are resampled 2,000 times, and each \cls{_silence_} clip
+counts as its own cluster. For three-seed models, the correctness of a clip is averaged over the seeds. A difference
+is called significant when its 95\% percentile interval excludes zero. The extension comparisons
+(Section~\ref{sec:extension}) use 1,000 resamples and seed 17 of each single model. The intervals cover only the sampling of test
+speakers. They are conditional on the trained models and on the chosen noise recordings, so they leave out the
+variation between training seeds and between recordings.

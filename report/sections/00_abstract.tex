@@ -1,0 +1,28 @@
+\begin{abstract}
+\noindent
+This project trains convolutional networks to recognize 10 spoken commands in 1-second clips of the
+\emph{Speech Commands} dataset \citep{warden2018}, with two extra classes for other words and for background sound.
+\begin{itemize}
+  \item \textbf{Core model.} A residual CNN on 40-band log-mel spectrograms was tuned in 3 groups of controlled
+        one-factor series (26 variants, 62 runs). Tuning raised validation accuracy from 93.1\% to 96.6\%.
+  \item \textbf{Test results.} On held-out speakers, the final model reaches 97.1\% accuracy, against 95.6\% for a
+        CRNN, 84.0\% for an MLP, and 58.0\% for logistic regression on MFCC statistics. A cluster bootstrap over
+        speakers confirms every gap.
+\end{itemize}
+The graduate extension asks whether the model's confidence drops together with its accuracy when the audio gets
+noisy. It mixes the test set with 6 noise types at signal-to-noise ratios from 20 to $-5$~dB and compares temperature
+scaling, noise-aware training, and deep ensembles. It finds three things:
+\begin{itemize}
+  \item A clean-trained CNN, calibrated on clean data, stays confident and wrong. Its confidence falls far more slowly
+        than its accuracy. On the noise types it knows from training, it has 44.9\% accuracy at 78.4\% confidence at
+        0~dB, and at $-5$~dB its accuracy falls to 19.3\% while its mean confidence \emph{rises} to 85.4\%. At
+        $-5$~dB the model labels 97--99\% of the speech in the exercise bike, the running tap, and white noise as
+        \cls{_silence_}.
+  \item Recalibration and ensembling do not fix this. Noise-aware training largely does on the tested noise types:
+        at 0~dB the noise-aware CNN keeps 89.4\% accuracy on seen and 87.2\% on unseen noise, with ECE of about 0.04
+        and confidence within 2 points of accuracy.
+  \item The split into seen and unseen noise mixes novelty with the design of the \cls{_silence_} class. With the
+        noise-aware CNN at 0~dB, the unseen types score about 2 points below the seen ones. With only 2 unseen
+        recordings, this gap cannot be told apart from differences in difficulty between recordings.
+\end{itemize}
+\end{abstract}

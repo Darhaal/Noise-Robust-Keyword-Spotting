@@ -1,0 +1,15 @@
+\section{Conclusion}
+\label{sec:conclusion}
+
+A small residual CNN on log-mel spectrograms recognizes the 12 classes of Speech Commands with 97.1\% accuracy on
+new speakers, ahead of a CRNN trained with the same settings, an MLP, and logistic regression. Controlled tuning showed that capacity matters most and the
+learning-rate schedule more than the optimizer, while the regularization choices each add little and do not add up. The ablations
+showed that a one-standard-deviation rule over 3 seeds is a weak filter when the gains are this small.
+
+The graduate extension answered its question clearly. A clean-trained keyword spotter does not lower its confidence
+in step with its accuracy when noise drowns the speech. On the noise types it uses for its silence class, it becomes
+more confident from 0 to $-5$~dB while its accuracy collapses, and it calls the commands silence. Temperature scaling and ensembles of clean models cannot repair
+this, because the problem is in what the model has learned, not in how its probabilities are scaled. Training with
+noise largely restores both accuracy and calibration on the tested seen and unseen noise types, at a cost of about one point of clean
+accuracy. The practical lesson is that calibration measured on clean data says little about calibration in the
+conditions where a device will actually be used.

@@ -1,0 +1,16 @@
+\begin{tabular}{llrlrl}
+\toprule
+series & variant & seeds & val acc & Δ vs base & decision \\
+\midrule
+base & base & 3 & 0.9605 ± 0.0005 & 0.0000 & threshold = base + 1 SD = 0.9609 \\
+E7 optimizer & Adam (L2) & 1 & 0.9603 & -0.0002 & rejected at screening \\
+E7 optimizer & SGD + Nesterov, lr 0.05 & 3 & 0.9644 ± 0.0003 & 0.0039 & ADOPTED \\
+E8 learning rate & lr 3e-4 & 1 & 0.9558 & -0.0047 & rejected at screening \\
+E8 learning rate & lr 3e-3 & 3 & 0.9643 ± 0.0003 & 0.0038 & passes, but changes a setting adopted earlier in this group \\
+E9 LR schedule & constant & 1 & 0.9474 & -0.0131 & rejected at screening \\
+E9 LR schedule & step & 1 & 0.9600 & -0.0005 & rejected at screening \\
+E9 LR schedule & one-cycle & 1 & 0.9605 & 0.0000 & rejected at screening \\
+E10 batch size & batch 64 & 3 & 0.9628 ± 0.0007 & 0.0023 & ADOPTED \\
+E10 batch size & batch 256 & 1 & 0.9596 & -0.0009 & rejected at screening \\
+\bottomrule
+\end{tabular}

@@ -1,0 +1,102 @@
+\section{Controlled tuning}
+\label{sec:tuning}
+
+\paragraph{Protocol.}
+Tuning runs in three groups of one-factor series, and each group starts from the current base configuration.
+\begin{enumerate}
+  \item The base is trained with all 3 seeds. The standard deviation over seeds measures run-to-run noise.
+  \item \textbf{Screening.} Every variant changes one setting of the base and is trained once (seed 17). The SGD variant also gets its own learning rate (see below).
+  \item \textbf{Confirmation.} A variant that beats the base mean by more than one seed standard deviation is
+        retrained with seeds 42 and 123.
+  \item \textbf{Adoption.} Within each series, the best confirmed variant is adopted if its 3-seed mean still beats
+        the base mean by more than one standard deviation. This is the same rule as in Project 1.
+\end{enumerate}
+The adopted changes of a group form the base of the next group, and the new 3-seed base also checks that the changes
+work together. Earlier results therefore guide later decisions, and every variant, adopted or not, stays in the
+tables. When two passing series in one group change the same setting, only the first is adopted. This happened once:
+a learning rate of $3\times10^{-3}$ passed in group 2, but the adopted SGD optimizer already sets its own rate.
+
+\begin{table}[H]
+\centering\small
+\caption{Tuning groups and series.}
+\label{tab:groups}
+\begin{tabularx}{\textwidth}{lX}
+\toprule
+Group & Series (variants) \\
+\midrule
+1. Input and architecture & E1 normalization (per-utterance, none), E2 mel bands (64), E3 depth (2, 4 blocks),
+ E4 width (24, 32), E5 initialization (Kaiming, Xavier), E6 activation (GELU, SiLU) \\
+2. Optimization & E7 optimizer (Adam, SGD with Nesterov at lr 0.05), E8 learning rate ($3\times10^{-4}$,
+ $3\times10^{-3}$), E9 schedule (constant, step, one-cycle), E10 batch size (64, 256) \\
+3. Regularization & E11 dropout (0.2), E12 weight decay ($10^{-3}$), E13 augmentation (time shift, SpecAugment,
+ both), E14 label smoothing (0.1) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+SGD is screened with a learning rate of 0.05, because the AdamW rate of $10^{-3}$ is far too small for plain SGD and
+the comparison would only show that.
+
+\paragraph{Results.}
+Figure~\ref{fig:tuning} shows every variant against the base of its group, and Tables~\ref{tab:tuning1},
+\ref{tab:tuning2}, and~\ref{tab:tuning3} give the numbers. Tuning raised validation accuracy from
+93.1\% $\pm$ 0.2 to 96.6\% $\pm$ 0.05 in 62 runs.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\textwidth]{fig_tuning}
+\caption{Every tuning variant, as validation accuracy minus the 3-seed base mean of its group. Green: adopted.
+Red: passed screening but not confirmed. Gray: rejected, or passed but not adopted (not the best of its series, or in conflict with an earlier
+adoption).}
+\label{fig:tuning}
+\end{figure}
+
+\begin{itemize}
+  \item \textbf{Group 1 (input and architecture)} gave most of the gain (about 85\%) and moved the base from 93.1\% to
+        96.0\%. Capacity mattered most: width 32 added 2.6 points and 4 blocks 1.1 points, while 2 blocks lost 2.0.
+        SiLU added 1.0 point and per-utterance normalization 0.4. Per-utterance normalization removes the overall
+        loudness of a clip, which differs between speakers and microphones but carries no information about the
+        word. Going from 40 to 64 mel bands lost 1.4 points, and Kaiming initialization lost 1.4.
+  \item \textbf{Group 2 (optimization)} added 0.4 points: SGD with Nesterov momentum at a learning rate of 0.05 and a
+        batch size of 64. The schedule mattered more than the optimizer. A constant learning rate lost 1.3 points
+        against the cosine schedule, while Adam, the step schedule, and one-cycle were within the noise.
+  \item \textbf{Group 3 (regularization)} added only 0.1 points. Weight decay of $10^{-3}$, SpecAugment (8 bands,
+        20 frames), and label smoothing of 0.1 each reached 96.6\% to 96.7\% alone and were adopted, but together they
+        reached 96.6\%, so their gains do not add up. Dropout of 0.2 passed screening and failed confirmation. A time
+        shift did not help, and time shift plus SpecAugment together was worse than either alone.
+\end{itemize}
+
+\begin{table}[H]
+\centering\footnotesize
+\caption{Group 1, input and architecture (validation accuracy, mean $\pm$ s.d.\ over the seeds run).}
+\label{tab:tuning1}
+\tabin{tab_tuning_1}
+\end{table}
+
+\begin{table}[H]
+\centering\footnotesize
+\caption{Group 2, optimization.}
+\label{tab:tuning2}
+\tabin{tab_tuning_2}
+\end{table}
+
+\begin{table}[H]
+\centering\footnotesize
+\caption{Group 3, regularization.}
+\label{tab:tuning3}
+\tabin{tab_tuning_3}
+\end{table}
+
+\paragraph{Final configuration.}
+ResCNN with width 32, 4 residual blocks, SiLU, and per-utterance normalization, trained with SGD (Nesterov momentum
+0.9, learning rate 0.05, cosine schedule), batch size 64, weight decay $10^{-3}$, SpecAugment, and label smoothing
+of 0.1, for at most 15 epochs. Figure~\ref{fig:curves} compares its learning curves with the starting configuration.
+The final model has a higher training loss, mostly because label smoothing keeps its training cross-entropy above
+about 0.53, yet it reaches a lower validation loss and a higher validation accuracy.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{fig_learning_curves}
+\caption{Learning curves of the starting configuration (gray) and the final configuration (blue), 3 seeds each.}
+\label{fig:curves}
+\end{figure}

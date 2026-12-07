@@ -1,0 +1,18 @@
+\begin{tabular}{llrlrl}
+\toprule
+series & variant & seeds & val acc & Δ vs base & decision \\
+\midrule
+base & base & 3 & 0.9309 ± 0.0019 & 0.0000 & threshold = base + 1 SD = 0.9328 \\
+E1 normalization & per-utterance & 3 & 0.9346 ± 0.0001 & 0.0038 & ADOPTED \\
+E1 normalization & none & 1 & 0.9282 & -0.0026 & rejected at screening \\
+E2 mel bands & 64 bands & 1 & 0.9165 & -0.0144 & rejected at screening \\
+E3 depth & 2 blocks & 1 & 0.9113 & -0.0196 & rejected at screening \\
+E3 depth & 4 blocks & 3 & 0.9423 ± 0.0035 & 0.0114 & ADOPTED \\
+E4 width & 24 channels & 3 & 0.9518 ± 0.0018 & 0.0210 & passes \\
+E4 width & 32 channels & 3 & 0.9564 ± 0.0018 & 0.0256 & ADOPTED \\
+E5 initialization & Kaiming normal & 1 & 0.9167 & -0.0141 & rejected at screening \\
+E5 initialization & Xavier uniform & 1 & 0.9312 & 0.0003 & rejected at screening \\
+E6 activation & GELU & 1 & 0.9293 & -0.0015 & rejected at screening \\
+E6 activation & SiLU & 3 & 0.9407 ± 0.0051 & 0.0099 & ADOPTED \\
+\bottomrule
+\end{tabular}

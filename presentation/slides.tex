@@ -1,0 +1,377 @@
+% =====================================================================================
+%  MTH 5320 - Project 2 presentation (Beamer, 16:9). Compile with pdfLaTeX.
+%  Figures: figures/*.pdf, copied from ../report/figures (written by the notebook).
+%  fig_slide_tuning.pdf (slide 5) and fig_slide_confidence.pdf (slide 8) are drawn from report tables by
+%  make_fig_slide_tuning.py and make_fig_slide_confidence.py.
+% =====================================================================================
+\pdfsuppressptexinfo=-1   % keep local file paths out of the PDF
+\documentclass[aspectratio=169,10pt]{beamer}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{amsmath, amssymb}
+\usepackage{appendixnumberbeamer}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, positioning}
+\graphicspath{{figures/}}
+
+% ---- look ---------------------------------------------------------------------------
+\definecolor{accent}{HTML}{2A78D6}
+\definecolor{accent2}{HTML}{EB6834}
+\definecolor{good}{HTML}{3A8F4B}
+\definecolor{ink}{HTML}{0B0B0B}
+\definecolor{ink2}{HTML}{52514E}
+\definecolor{soft}{HTML}{F1F5FB}
+\setbeamercolor{normal text}{fg=ink}
+\setbeamercolor{structure}{fg=accent}
+\setbeamercolor{alerted text}{fg=accent2!90!black}
+\setbeamercolor{block title}{fg=white, bg=accent}
+\setbeamercolor{block body}{fg=ink, bg=soft}
+\setbeamerfont{frametitle}{series=\bfseries, size=\Large}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{itemize items}[circle]
+\setbeamertemplate{enumerate items}[default]
+\setbeamertemplate{blocks}[rounded]
+\setbeamertemplate{frametitle}{%
+  \vspace*{0.35cm}\insertframetitle\par\vspace*{0.05cm}{\color{accent}\rule{1.6cm}{1.6pt}}}
+\setbeamertemplate{footline}{%
+  \hfill{\scriptsize\color{ink2}A.~Okhten \textbullet{} MTH 5320 Project 2\quad
+  \insertframenumber/\inserttotalframenumber}\hspace*{0.55cm}\vspace*{0.3cm}}
+\setlength{\leftmargini}{1.2em}
+
+\newcommand{\hl}[1]{{\color{accent}\bfseries #1}}
+\newcommand{\bad}[1]{{\color{accent2!90!black}\bfseries #1}}
+\newcommand{\ok}[1]{{\color{good}\bfseries #1}}
+\newcommand{\cls}[1]{\texttt{\detokenize{#1}}}
+\newcommand{\faint}[1]{{\color{ink2!70}\footnotesize #1}}
+
+\title{\textbf{Noise-Robust and Calibrated Keyword Spotting}}
+\author{Artem Okhten}
+\institute{MTH 5320, Project 2}
+\date{Fall 2026}
+
+\begin{document}
+
+% -------------------------------------------------------------------------------------
+\begin{frame}[plain]
+\vspace*{1.1cm}
+{\Huge\bfseries\color{ink} Noise-Robust and Calibrated\\[4pt] Keyword Spotting\par}
+\vspace{0.25cm}{\color{accent}\rule{3cm}{2pt}}\par\vspace{0.5cm}
+{\large Artem Okhten}\par\vspace{0.1cm}
+{\color{ink2} MTH 5320, Project 2 \textbullet{} Fall 2026}\par\vspace{0.9cm}
+{\small\color{ink2} Speech Commands v0.02 \textbullet{} residual CNN \textbullet{} controlled tuning
+\textbullet{} calibration under noise: temperature scaling, noise-aware training, deep ensembles}
+\end{frame}
+
+% -------------------------------------------------------------------------------------
+\begin{frame}{Problem and questions}
+\begin{columns}[T]
+\begin{column}{0.48\textwidth}
+\textbf{Keyword spotting}
+\begin{itemize}
+  \item A device listens all the time for a few command words.
+  \item It must be small, it must work in noise, and it must know when it is unsure.
+  \item \hl{12 classes}: \emph{yes, no, up, down, left, right, on, off, stop, go}, plus \cls{_unknown_} (25 other
+        words) and \cls{_silence_}.
+  \item Input: a 1-second clip as a 40 $\times$ 101 log-mel spectrogram.
+\end{itemize}
+\end{column}
+\begin{column}{0.48\textwidth}
+\textbf{Questions}
+\begin{enumerate}
+  \item How accurate is a small residual CNN, and which choices matter?
+  \item \hl{Graduate extension:} when the audio gets noisy, does the confidence drop with the accuracy, or does the
+        model stay \bad{confident and wrong}?
+\end{enumerate}
+\vspace{0.3cm}
+\faint{All decisions on validation. Test used once, after every model is frozen. 3 seeds per model.}
+\end{column}
+\end{columns}
+\end{frame}
+
+% -------------------------------------------------------------------------------------
+\begin{frame}{Data: Speech Commands v0.02}
+\begin{columns}[T]
+\begin{column}{0.5\textwidth}
+\textbf{Audit}
+\begin{itemize}
+  \item 105,829 clips, 35 words, \hl{2,618 speakers}.
+  \item Official lists: no speaker in two splits, so test means \hl{new voices}.
+  \item 10,435 clips shorter than 1 s: zero-padded.
+  \item 1,540 groups of exact duplicates, each inside one word, speaker, and split: \hl{1,987 extra copies removed}.
+\end{itemize}
+\end{column}
+\begin{column}{0.46\textwidth}
+\textbf{12-class task}
+\begin{itemize}
+  \item \cls{_unknown_}: sampled to the size of one command.
+  \item \cls{_silence_}: crops of background noise at a random volume.
+  \item Train / val / test: \hl{36,076 / 4,430 / 4,743} clips.
+\end{itemize}
+\textbf{Noise}: 6 recordings, split in time 60/20/20.
+\begin{itemize}
+  \item \hl{Seen}: dishes, exercise bike, running tap, white noise.
+  \item \hl{Unseen}: a cat, pink noise. Never used in training.
+\end{itemize}
+\end{column}
+\end{columns}
+\end{frame}
+
+% -------------------------------------------------------------------------------------
+\begin{frame}{Models and tuning protocol}
+\centering
+\begin{tikzpicture}[node distance=0.3cm,
+    box/.style={draw=accent, rounded corners=2pt, fill=soft, align=center, font=\scriptsize,
+                minimum height=0.95cm, inner sep=3pt},
+    arr/.style={-{Stealth[length=4pt]}, thick, ink2}]
+  \node[box] (a) {log-mel input\\$40 \times 101$};
+  \node[box, right=of a] (b) {conv $3 \times 3$, 32 channels\\BN, SiLU, avg pool $4 \times 3$};
+  \node[box, right=of b, fill=accent!15] (c) {4 residual blocks\\2 conv $3 \times 3$ + skip};
+  \node[box, right=of c] (d) {global\\average pool};
+  \node[box, right=of d] (e) {linear\\12 classes};
+  \foreach \u/\v in {a/b, b/c, c/d, d/e} \draw[arr] (\u) -- (\v);
+\end{tikzpicture}\\[3pt]
+{\scriptsize\color{ink2}Final \textbf{ResCNN} (res8 style): 74,988 parameters.}
+\vspace{0.3cm}
+\begin{columns}[T]
+\begin{column}{0.47\textwidth}
+\raggedright
+\textbf{Compared with}
+\begin{itemize}
+  \item \textbf{CRNN}: convolutions plus a bidirectional GRU, same training settings.
+  \item Baselines: \textbf{MLP} on the spectrogram, \textbf{logistic regression} on MFCC statistics.
+\end{itemize}
+\textbf{Compute}: laptop CPU, 4 runs in parallel, every run cached. \hl{81 runs, about 37 hours.}
+\end{column}
+\begin{column}{0.5\textwidth}
+\textbf{Controlled tuning, 3 groups}
+\begin{enumerate}
+  \item Base with 3 seeds: the seed spread is the noise level.
+  \item Screen each one-factor variant with 1 seed.
+  \item Confirm the ones above base + 1 SD with 2 more seeds.
+  \item Adopt the best confirmed variant per series.
+\end{enumerate}
+\faint{Group 1: input and architecture. Group 2: optimization. Group 3: regularization. 26 variants, 62 runs.}
+\end{column}
+\end{columns}
+\end{frame}
+
+% -------------------------------------------------------------------------------------
+\begin{frame}{Tuning: capacity mattered most}
+\begin{columns}[c]
+\begin{column}{0.56\textwidth}
+\centering\includegraphics[width=\textwidth, height=0.81\textheight, keepaspectratio]{fig_slide_tuning}
+\end{column}
+\begin{column}{0.42\textwidth}
+Validation accuracy \hl{93.1\% $\rightarrow$ 96.6\%}
+\begin{itemize}
+  \item Group 1: \hl{+3.0 points}. Width 32, 4 blocks, SiLU, per-clip normalization.
+  \item Group 2: +0.4. SGD with Nesterov, lr 0.05, batch 64.
+  \item Group 3: +0.1. Weight decay, SpecAugment, label smoothing.
+  \item Group 3 gains \bad{do not add up}: +0.2 to +0.3 each alone, +0.1 together.
+\end{itemize}
+\end{column}
+\end{columns}
+\end{frame}
+
+% -------------------------------------------------------------------------------------
+\begin{frame}{Test results: 97.1\% on new speakers}
+\begin{columns}[c]
+\begin{column}{0.55\textwidth}
+\centering\footnotesize
+\begin{tabular}{lcc}
+\toprule
+Model & Test accuracy & vs.\ ResCNN \\
+\midrule
+\textbf{ResCNN (final)} & \textbf{97.1\%} $\pm$ 0.1 & \\
+CRNN & 95.6\% $\pm$ 0.5 & $-1.5$ \\
+MLP & 84.0\% $\pm$ 0.5 & $-13.1$ \\
+Logistic regression & 58.0\% & $-39.1$ \\
+\midrule
+No residual & 97.3\% $\pm$ 0.1 & $+0.2$ \\
+No SpecAugment & 97.2\% $\pm$ 0.3 & $+0.1$ (n.s.) \\
+\bottomrule
+\end{tabular}\\[4pt]
+\faint{$\pm$: SD over 3 seeds. Speaker bootstrap, 95\% intervals:\\ all gaps significant except ``No SpecAugment''.}
+\end{column}
+\begin{column}{0.42\textwidth}
+\begin{itemize}
+  \item False accepts 3.4\%, false rejects 0.9\%.
+  \item The MLP sees the same input, so the 13-point gap comes from \hl{the model and its training}.
+  \item Ablations: the skip connections and SpecAugment \bad{do not help} on new speakers.
+  \item A 1-SD rule over 3 seeds is a weak filter when the gains are this small.
+\end{itemize}
+\end{column}
+\end{columns}
+\end{frame}
+
+% -------------------------------------------------------------------------------------
+\begin{frame}{Extension: setup}
+\begin{columns}[T]
+\begin{column}{0.48\textwidth}
+\textbf{Corrupted test sets}
+\begin{itemize}
+  \item Every test clip mixed with each of the \hl{6 noise types} at \hl{20, 10, 5, 0, $-5$ dB}.
+  \item \cls{_silence_} clips replaced by the same noise.
+  \item Same seeded crops for every model.
+\end{itemize}
+\textbf{Metrics}: accuracy, mean confidence, \hl{gap = confidence $-$ accuracy}, ECE, AURC.
+\end{column}
+\begin{column}{0.5\textwidth}
+\textbf{Methods} \faint{(final CNN configuration)}
+\begin{itemize}
+  \item \textbf{Baseline}: clean CNN + temperature scaling on clean validation.
+  \item Clean CNN + TS on \emph{noisy} validation.
+  \item \textbf{Noise-aware CNN}: 80\% of training speech clips mixed with seen noise.
+  \item Deep ensembles of 5 clean or 5 noise-aware CNNs.
+\end{itemize}
+\faint{Label smoothing makes raw models underconfident (T = 0.53 to 0.58), so every method uses TS.}
+\end{column}
+\end{columns}
+\end{frame}
+
+% -------------------------------------------------------------------------------------
+\begin{frame}{The clean CNN stays confident and wrong}
+\begin{columns}[c]
+\begin{column}{0.6\textwidth}
+\centering\includegraphics[width=\textwidth, height=0.8\textheight, keepaspectratio]{fig_slide_confidence}
+\end{column}
+\begin{column}{0.38\textwidth}
+\textbf{Baseline} (blue), seen noise:
+\begin{itemize}
+  \item Clean audio: ECE \ok{0.007}, almost perfect.
+  \item 0 dB: accuracy 44.9\%, confidence 78.4\%.
+  \item $-5$ dB: accuracy \bad{19.3\%}, confidence \bad{rises to 85.4\%}.
+\end{itemize}
+\textbf{Noise-aware CNN} (green):
+\begin{itemize}
+  \item Gap stays within \ok{3.3 points} down to $-5$ dB.
+\end{itemize}
+\end{column}
+\end{columns}
+\end{frame}
+
+% -------------------------------------------------------------------------------------
+\begin{frame}{Why: the errors are confident silence}
+\centering
+Share of \emph{speech} clips that the model labels \cls{_silence_}\\[6pt]
+\small
+\begin{tabular}{lcccc|cc}
+\toprule
+ & \multicolumn{4}{c|}{\textbf{seen} noise types} & \multicolumn{2}{c}{\textbf{unseen}} \\
+ & dishes & bike & tap & white & cat & pink \\
+\midrule
+Clean CNN, 0 dB & 7\% & \bad{68\%} & \bad{76\%} & \bad{66\%} & 24\% & 4\% \\
+Clean CNN, $-5$ dB & 47\% & \bad{97\%} & \bad{99\%} & \bad{98\%} & 67\% & 29\% \\
+Noise-aware CNN, $-5$ dB & 4\% & 2\% & 1\% & 1\% & 1\% & 0\% \\
+\bottomrule
+\end{tabular}\\[10pt]
+\begin{itemize}
+  \item \cls{_silence_} is trained on the \hl{seen} noise types.
+  \item A command buried in that noise looks like silence, so the clean model \bad{ignores the word, and is sure}.
+  \item On a device, these are missed commands with no warning.
+\end{itemize}
+\end{frame}
+
+% -------------------------------------------------------------------------------------
+\begin{frame}{What helps, and what does not}
+\begin{columns}[T]
+\begin{column}{0.48\textwidth}
+\textbf{Does not fix it}
+\begin{itemize}
+  \item \textbf{TS on noisy validation}: at 0 dB, ECE better on seen noise (0.35 $\rightarrow$ 0.28), \bad{worse} on unseen
+        (0.066 $\rightarrow$ 0.103) and on clean audio.
+  \item \textbf{Ensemble of 5 clean CNNs}: best on clean audio (97.5\%), but at 0 dB seen: 41.8\% accuracy at
+        \bad{79.3\% confidence}.
+\end{itemize}
+\faint{Both keep the clean training data, so the blind spot stays.}
+\end{column}
+\begin{column}{0.48\textwidth}
+\textbf{Largely fixes it: noise-aware training}
+\begin{itemize}
+  \item 0 dB: \ok{89.4\%} seen, \ok{87.2\%} unseen (baseline 44.9\% and 73.3\%).
+  \item At 0 dB, confidence within \ok{2 points} of accuracy.
+  \item Cost: 1.2 points of clean accuracy (95.9\% vs.\ 97.1\%).
+  \item Noise-aware ensemble: best ECE at 0 dB (0.033 / 0.041) and lowest AURC in all four tested conditions.
+\end{itemize}
+\end{column}
+\end{columns}
+\end{frame}
+
+% -------------------------------------------------------------------------------------
+\begin{frame}{Seen vs.\ unseen noise, and selective prediction}
+\begin{columns}[c]
+\begin{column}{0.5\textwidth}
+\textbf{Seen vs.\ unseen}
+\begin{itemize}
+  \item Clean CNN at 0 dB: unseen is \emph{easier} (73.3\% vs.\ 44.9\%), because seen noise is what it calls
+        silence.
+  \item Noise-aware CNN: 89.4\% seen vs.\ 87.2\% unseen, \hl{2.2 points}. With 2 unseen recordings, this
+        mixes novelty with how hard each recording is.
+  \item Hardest unseen type: the cat (83.8\%).
+\end{itemize}
+\end{column}
+\begin{column}{0.48\textwidth}
+\textbf{Selective prediction}: does confidence rank the errors last?\\[4pt]
+\centering\footnotesize
+\begin{tabular}{lcc}
+\toprule
+AURC at 0 dB, all with TS & seen & unseen \\
+\midrule
+Clean CNN (baseline) & \bad{0.4207} & 0.0883 \\
+Clean ensemble & 0.4557 & 0.0735 \\
+Noise-aware CNN & \ok{0.0199} & \ok{0.0272} \\
+Noise-aware ensemble & \ok{0.0164} & \ok{0.0224} \\
+\bottomrule
+\end{tabular}\\[4pt]
+\raggedright\faint{Noise-aware models make almost no errors among the clips they are most sure about.}
+\end{column}
+\end{columns}
+\end{frame}
+
+% -------------------------------------------------------------------------------------
+\begin{frame}{Limitations and future work}
+\begin{columns}[T]
+\begin{column}{0.48\textwidth}
+\textbf{Limitations}
+\begin{itemize}
+  \item One dataset, isolated 1-second words.
+  \item 6 noise recordings, only 2 unseen.
+  \item \cls{_silence_} built from the seen noise.
+  \item SNR over the whole clip, pauses included.
+  \item 1 screening seed, 3 seeds overall.
+\end{itemize}
+\end{column}
+\begin{column}{0.48\textwidth}
+\textbf{Future work}
+\begin{itemize}
+  \item Temperature that depends on the noise level.
+  \item Silence class from separate recordings.
+  \item Many more unseen noise types.
+  \item Streaming audio: false triggers per hour.
+\end{itemize}
+\end{column}
+\end{columns}
+\end{frame}
+
+% -------------------------------------------------------------------------------------
+\begin{frame}{Conclusions}
+\begin{enumerate}
+  \item A small residual CNN reaches \hl{97.1\%} on new speakers. Capacity matters most, and small
+        regularization gains do not add up.
+  \item A clean-trained keyword spotter \bad{stays confident and wrong} in noise. On the noise it calls silence, its
+        confidence even rises from 0 to $-5$ dB while its accuracy collapses.
+  \item Temperature scaling and clean ensembles cannot repair this. \ok{Noise-aware training} largely restores
+        both accuracy and confidence on the tested seen and unseen noise, at a cost of about one point of clean
+        accuracy.
+\end{enumerate}
+\vspace{0.4cm}
+\begin{block}{Take-away}
+Calibration measured on clean data says little about calibration where the device is actually used.
+\end{block}
+\end{frame}
+
+\end{document}

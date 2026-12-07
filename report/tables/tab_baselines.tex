@@ -1,0 +1,9 @@
+\begin{tabular}{llllllll}
+\toprule
+ & acc & macro\_f1 & far & frr & nll & brier & ece \\
+\midrule
+majority class & 0.0896 & 0.0137 & 1.0000 & 0.0000 & 18.2072 & 1.8208 & 0.9104 \\
+logistic regression, MFCC stats (C=0.01) & 0.5677 & 0.5619 & 0.4051 & 0.0498 & 1.3059 & 0.5680 & 0.0507 \\
+MLP on spectrogram (3 seeds) & 0.8673 ± 0.0024 & 0.8666 ± 0.0024 & 0.1621 ± 0.0008 & 0.0202 ± 0.0023 & 0.4649 ± 0.0059 & 0.1941 ± 0.0013 & 0.0376 ± 0.0023 \\
+\bottomrule
+\end{tabular}

@@ -1,0 +1,100 @@
+% =====================================================================================
+%  MTH 5320 - Project 2 report
+%  Noise-Robust and Calibrated Keyword Spotting
+%  Compile with pdfLaTeX (Overleaf default). Figures: figures/*.pdf, tables: tables/*.tex
+%  Figures and tables are written by MTH5320_Project2.ipynb (helpers show() and save_table()).
+% =====================================================================================
+\pdfsuppressptexinfo=-1   % keep local file paths out of the PDF
+\documentclass[11pt]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage[letterpaper, margin=1in]{geometry}
+\usepackage{amsmath, amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{tabularx}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{adjustbox}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage[round]{natbib}
+\usepackage{newunicodechar}
+\usepackage[colorlinks=true, linkcolor=blue!50!black, citecolor=blue!50!black, urlcolor=blue!50!black]{hyperref}
+\hypersetup{pdftitle={Noise-Robust and Calibrated Keyword Spotting}, pdfauthor={Artem Okhten}}
+
+\captionsetup{font=small, labelfont=bf, skip=4pt}
+\setlist{itemsep=2pt, topsep=4pt}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+\graphicspath{{figures/}}
+
+% Unicode characters that appear in generated tables
+\newunicodechar{−}{\ensuremath{-}}
+\newunicodechar{×}{\ensuremath{\times}}
+\newunicodechar{±}{\ensuremath{\pm}}
+\newunicodechar{Δ}{\ensuremath{\Delta}}
+\newunicodechar{≥}{\ensuremath{\geq}}
+\newunicodechar{≤}{\ensuremath{\leq}}
+
+% helpers
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\cls}[1]{\texttt{\detokenize{#1}}}
+\newcommand{\tabin}[1]{\begin{adjustbox}{max width=\textwidth}\input{tables/#1}\end{adjustbox}}
+
+% the notebook code is appended as Appendix A, set to \includecodefalse to omit it
+\newif\ifincludecode
+\includecodetrue
+
+\lstset{
+  language=Python, basicstyle=\ttfamily\scriptsize, breaklines=true, breakatwhitespace=false,
+  columns=fullflexible, keepspaces=true, showstringspaces=false, frame=single, framerule=0.3pt,
+  rulecolor=\color{black!25}, backgroundcolor=\color{black!3}, keywordstyle=\color{blue!60!black}\bfseries,
+  commentstyle=\color{green!40!black}\itshape, stringstyle=\color{red!50!black}, upquote=true,
+  aboveskip=4pt, belowskip=6pt, xleftmargin=2pt, xrightmargin=2pt
+}
+\input{code/literate.tex}
+
+\title{\textbf{Noise-Robust and Calibrated Keyword Spotting}}
+\author{Artem Okhten\\[2pt] \small MTH 5320, Project 2 \quad $\cdot$ \quad Fall 2026}
+\date{}
+
+\begin{document}
+\maketitle
+
+\input{sections/00_abstract}
+
+\tableofcontents
+\clearpage
+
+\input{sections/01_introduction}
+\input{sections/02_data}
+\input{sections/03_methods}
+\input{sections/04_baselines}
+\input{sections/05_tuning}
+\input{sections/06_comparison}
+\input{sections/07_test}
+\input{sections/08_extension}
+\input{sections/09_limitations}
+\input{sections/10_conclusion}
+\input{sections/ai_statement}
+
+\input{sections/references}
+
+\ifincludecode
+\clearpage
+\appendix
+\section{Notebook source code}
+\label{app:code}
+The complete code of the accompanying notebook \code{MTH5320\_Project2.ipynb}, cell by cell, grouped by notebook
+section. Running the notebook top to bottom reproduces every number, table, and figure in this report. Trained runs
+are cached, so a second run takes about 40 minutes on a laptop CPU instead of the 37 hours of the first one.
+\input{code/notebook_code}
+\fi
+
+\end{document}

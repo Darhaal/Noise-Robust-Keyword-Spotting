@@ -1,0 +1,12 @@
+\begin{tabular}{lrrrl}
+\toprule
+ & Δ accuracy & 95\% CI low & 95\% CI high & significant \\
+comparison &  &  &  &  \\
+\midrule
+ResCNN (final) − CRNN & 0.0145 & 0.0096 & 0.0196 & yes \\
+ResCNN (final) − ResCNN without residual connections & -0.0022 & -0.0041 & -0.0005 & yes \\
+ResCNN (final) − ResCNN without augmentation & -0.0011 & -0.0041 & 0.0019 & no \\
+ResCNN (final) − MLP baseline & 0.1309 & 0.1154 & 0.1471 & yes \\
+ResCNN (final) − logistic regression (MFCC stats) & 0.3908 & 0.3655 & 0.4134 & yes \\
+\bottomrule
+\end{tabular}

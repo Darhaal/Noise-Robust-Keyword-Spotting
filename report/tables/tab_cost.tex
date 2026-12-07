@@ -1,0 +1,11 @@
+\begin{tabular}{lrrrrr}
+\toprule
+ & params & epoch s (4 threads) & epoch s (1 thread) & effective s / epoch with 4 workers & 15-epoch run, min (4 workers) \\
+model &  &  &  &  &  \\
+\midrule
+ResCNN width 16 (default) & 14396 & 27.2 & 49.9 & 12.5 & 3.1 \\
+ResCNN width 32 & 56428 & 73.2 & 125.0 & 31.2 & 7.8 \\
+CRNN width 32, GRU 64 & 97964 & 126.9 & 159.1 & 39.8 & 9.9 \\
+MLP 2 x 256 & 1103372 & 3.0 & 4.6 & 1.2 & 0.3 \\
+\bottomrule
+\end{tabular}

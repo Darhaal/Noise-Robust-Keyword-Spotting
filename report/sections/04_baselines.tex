@@ -1,0 +1,22 @@
+\section{Baselines}
+\label{sec:baselines}
+
+The baselines show what the convolutional models must beat (Table~\ref{tab:baselines}). Always predicting the most
+frequent class reaches 9.0\% validation accuracy. Logistic regression on MFCC statistics reaches 56.8\%, with the
+inverse regularization strength $C$ chosen on validation (Table~\ref{tab:logreg}). The MLP on the full spectrogram
+reaches 86.7\% (3 seeds). Both learned baselines leave a large gap, which makes sense because neither can detect a local
+time-frequency pattern wherever it occurs in the clip.
+
+\begin{table}[H]
+\centering\footnotesize
+\caption{Logistic regression on MFCC statistics: choice of $C$ on validation.}
+\label{tab:logreg}
+\tabin{tab_logreg}
+\end{table}
+
+\begin{table}[H]
+\centering\footnotesize
+\caption{Baselines on validation (mean $\pm$ s.d.\ over 3 seeds for the MLP).}
+\label{tab:baselines}
+\tabin{tab_baselines}
+\end{table}

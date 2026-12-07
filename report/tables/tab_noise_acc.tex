@@ -1,0 +1,13 @@
+\begin{tabular}{lrrrrrr}
+\toprule
+accuracy, 0 dB & doing\_the\_dishes & exercise\_bike & running\_tap & white\_noise & dude\_miaowing & pink\_noise \\
+method &  &  &  &  &  &  \\
+\midrule
+Clean CNN, uncalibrated & 0.798 & 0.352 & 0.287 & 0.360 & 0.633 & 0.833 \\
+Clean CNN + TS (clean val) & 0.798 & 0.352 & 0.287 & 0.360 & 0.633 & 0.833 \\
+Clean CNN + TS (noisy val) & 0.798 & 0.352 & 0.287 & 0.360 & 0.633 & 0.833 \\
+Noise-aware CNN + TS (clean val) & 0.856 & 0.890 & 0.917 & 0.912 & 0.838 & 0.905 \\
+Deep ensemble + TS, 5 clean CNNs & 0.818 & 0.304 & 0.219 & 0.331 & 0.644 & 0.860 \\
+Deep ensemble + TS, 5 noise-aware CNNs & 0.877 & 0.901 & 0.923 & 0.919 & 0.861 & 0.903 \\
+\bottomrule
+\end{tabular}

@@ -1,0 +1,32 @@
+\section{Introduction}
+\label{sec:intro}
+
+A voice assistant on a phone or a smart speaker listens all the time for a small set of command words. This
+\textbf{keyword spotting} runs on small devices, so the model has to be compact, and it runs in kitchens, cars, and
+streets, so it has to cope with noise. It also has to know when it is unsure. A command executed by mistake is a false
+trigger, and a command the device ignores with full confidence gives the user no hint that it should be repeated.
+
+This project studies keyword spotting on \textbf{Google Speech Commands v0.02} \citep{warden2018}: 105,829
+clips of at most one second, covering 35 words spoken by 2,618 speakers. The task follows the standard 12-class setup: the 10 commands
+\emph{yes, no, up, down, left, right, on, off, stop, go}, an \cls{_unknown_} class for the other 25 words, and a
+\cls{_silence_} class for background sound without speech.
+
+\paragraph{Questions studied.}
+\begin{enumerate}
+  \item \emph{Core.} How accurately can a small residual CNN recognize the commands, and which input, architecture,
+        optimization, and regularization choices matter? The CNN is compared with a CRNN, an MLP, and logistic
+        regression, through controlled one-factor tuning series and ablations.
+  \item \emph{Graduate extension (MTH 5320).} \textbf{When the audio becomes noisy, does the model's confidence drop
+        together with its accuracy, or does the model stay confident and wrong?} A clean-trained CNN with temperature
+        scaling is compared with noise-aware training and deep ensembles, on noise types seen and unseen in training,
+        at signal-to-noise ratios (SNR) from clean audio down to $-5$~dB.
+\end{enumerate}
+
+\paragraph{Evaluation protocol.}
+The official validation and test lists put every speaker in exactly one split, so validation and test accuracy
+measure performance on new voices. Every modeling decision uses the validation set. The test set is first used after
+all core models are trained and frozen (Section~\ref{sec:test}). The noise-aware and ensemble models of the extension
+are trained and calibrated without the test set and then scored on the clean test set and on corrupted copies of it.
+All randomness is seeded, every compared network is trained with 3 seeds $\{17, 42, 123\}$ (screening runs use seed
+17 only, and the ensembles add seeds 7 and 99), and
+the accompanying notebook \code{MTH5320\_Project2.ipynb} reproduces every number in this report.

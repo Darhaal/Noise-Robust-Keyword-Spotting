@@ -1,0 +1,88 @@
+\section{Data}
+\label{sec:data}
+
+\subsection{Audit}
+\label{sec:audit}
+
+The dataset comes as one folder of 16~kHz WAV files per word, two text files that list the validation and test
+clips, and a \code{\_background\_noise\_} folder with 6 long noise recordings. File names have the form
+\code{<speaker>\_nohash\_<n>.wav}, so the speaker of every clip is known. The notebook reads every clip once and
+records its split, speaker, length, peak amplitude, RMS level, and an MD5 hash of the audio samples.
+Table~\ref{tab:audit} summarizes the result and Figure~\ref{fig:audit} shows the distributions.
+
+\begin{table}[H]
+\centering\footnotesize
+\caption{Audit of Speech Commands v0.02 (all 35 words, official split lists).}
+\label{tab:audit}
+\tabin{tab_audit}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{fig_audit}
+\caption{Audit of the raw clips.}
+\label{fig:audit}
+\end{figure}
+
+The audit led to four decisions.
+\begin{itemize}
+  \item \textbf{Speakers.} No speaker appears in two splits, so the official lists are kept as they are.
+  \item \textbf{Short clips.} About one clip in ten (10,435 clips) is shorter than 1 second. These clips are
+        zero-padded on both sides to 16,000 samples. No clip is longer.
+  \item \textbf{Clipping.} 4,148 clips touch the 16-bit limit. Most of them have short clipping peaks in otherwise
+        normal recordings, so they are kept. The flag is reported, not used as a filter.
+  \item \textbf{Duplicates.} 1,540 groups of exact duplicates hold 3,527 clips. Every group has a single word, a single
+        speaker, and a single split, so the copies are repeated saves of one recording. They carry no label conflict
+        and no leakage between splits, but they would count one recording several times, so only one copy of each is
+        kept (1,987 copies removed).
+\end{itemize}
+
+\subsection{The 12-class task}
+\label{sec:task}
+
+The 10 command words keep their own labels. The other 25 words form a pool for \cls{_unknown_}, and each split samples
+as many \cls{_unknown_} clips as the average command word has in that split, so \cls{_unknown_} is about as frequent
+as one command. The \cls{_silence_} class gets the same number of clips, cut from noise recordings of the same split
+at a random volume (gain drawn uniformly from 0 to 1, so some clips are close to digital silence). All sampling uses a
+fixed data seed, so every model sees the same clips. Table~\ref{tab:splits} gives the class counts. The final splits
+hold 36,076 training, 4,430 validation, and 4,743 test clips.
+
+\begin{table}[H]
+\centering\footnotesize
+\caption{Clips per class and split after duplicate removal and sampling.}
+\label{tab:splits}
+\tabin{tab_splits}
+\end{table}
+
+\paragraph{Background noise.}
+The 6 noise recordings last 60 to 95 seconds each (Table~\ref{tab:noise}). They are used twice: to build the
+\cls{_silence_} class and, in the extension, to corrupt speech at a chosen SNR. Each recording is split \emph{in time}:
+the first 60\% for training, the next 20\% for validation, and the last 20\% for testing, so no stretch of noise
+appears in two splits. Four types are \textbf{seen} (dishes, exercise bike, running tap, white noise). They supply the
+\cls{_silence_} clips and the noise-aware training. Two are held out completely as \textbf{unseen} noise: a cat
+(\code{dude\_miaowing}, non-stationary and harmonic) and pink noise (stationary, but with a different spectrum from
+white noise). This choice was fixed before any model was trained.
+
+\begin{table}[H]
+\centering\footnotesize
+\caption{Background noise recordings and their time split (seconds).}
+\label{tab:noise}
+\tabin{tab_noise}
+\end{table}
+
+\subsection{Features}
+\label{sec:features}
+
+Each clip becomes a 40~$\times$~101 log-mel spectrogram, computed with PyTorch. A short-time Fourier transform with a
+25~ms Hann window (400 samples), a 10~ms hop (160 samples), and a 512-point FFT with centered frames gives 101 frames
+for one second. The power spectrum is projected onto 40 triangular mel filters between 20~Hz and 8~kHz, and the natural
+log is taken with a floor of $10^{-6}$. Features are cached as raw log-mel values. Normalization is a modeling choice
+(Section~\ref{sec:tuning}), so it is applied inside training, with statistics from the training set only.
+Figure~\ref{fig:logmel} shows examples.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{fig_logmel_examples}
+\caption{Log-mel spectrograms of example clips.}
+\label{fig:logmel}
+\end{figure}

@@ -1,0 +1,43 @@
+\section{Limitations, unsuccessful approaches, and future work}
+\label{sec:limitations}
+
+\subsection{Limitations}
+\begin{itemize}
+  \item \textbf{Task.} The study uses one dataset, one language, and 1-second clips with the word already cut out.
+        A deployed keyword spotter runs on a continuous stream and has to find the word as well.
+  \item \textbf{Noise.} There are 6 noise recordings of 60 to 95 seconds each. Every test crop comes from the last
+        20\% of its recording (12 to 19 seconds), and the unseen group has only 2 types, so the conclusions about
+        novelty rest on 2 recordings.
+  \item \textbf{Silence class.} \cls{_silence_} is built from the seen noise types, so here ``seen noise'' also means
+        ``noise the model has learned to call silence''. A silence class built from other recordings would change the
+        seen results.
+  \item \textbf{SNR.} The SNR uses the power of the whole padded clip, pauses included. During the word itself the
+        local SNR is higher than the nominal value, so the dB scale here is not comparable to studies that measure
+        SNR over speech only. The mix is also clipped to the 16-bit range. At $-5$~dB, 35\% of the speech clips
+        have at least one clipped sample, but only 0.16\% of all samples are clipped. The effective SNR is 0.03~dB
+        higher than nominal on average, and 1.1\% of the clips move by more than 0.5~dB (at most 3.9~dB).
+  \item \textbf{Tuning.} Screening used one seed, and adoption used a one-standard-deviation rule over 3 seeds. The
+        ablations show that this rule can admit changes worth nothing. The whole study took about 37 hours on a
+        4-core laptop CPU, which ruled out more seeds.
+  \item \textbf{Cost.} An ensemble needs 5 forward passes. The single noise-aware CNN gets most of the ensemble's
+        benefit at a fifth of the cost.
+\end{itemize}
+
+\subsection{Unsuccessful approaches}
+Every rejected tuning variant stays in Tables~\ref{tab:tuning1}--\ref{tab:tuning3}. The clearest failures were 64
+mel bands, 2 residual blocks, Kaiming initialization, and a constant learning rate, each of which lost more than one
+point of validation accuracy. Time shift plus SpecAugment together was worse than either alone, and dropout of 0.2
+passed screening but not confirmation. Among the architectures, the CRNN lost to the simpler ResCNN, and the residual
+connections did not help at 4 blocks. In the extension, a temperature fitted on noisy validation data and an
+ensemble of clean models both failed to keep the confidence honest under noise.
+
+\subsection{Future work}
+\begin{itemize}
+  \item \textbf{Noise-dependent temperature.} A temperature that depends on an estimate of the noise level might fix
+        the clean CNN without retraining.
+  \item \textbf{A separate silence source.} Building \cls{_silence_} from recordings that are never used to corrupt
+        speech would separate novelty from the silence effect.
+  \item \textbf{More noise.} A larger noise collection with many unseen types would test generalization properly.
+  \item \textbf{Streaming evaluation.} Running the model on continuous audio would measure false triggers per hour,
+        the number that matters on a device.
+\end{itemize}
